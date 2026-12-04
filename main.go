@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	AppVersion       = "1.4.4"
+	AppVersion       = "1.4.5"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -322,6 +322,7 @@ func buildHAContext() string {
 		sb.WriteString("- Dispositivos ligados na casa: Todos desligados no momento.\n")
 	}
 
+	sb.WriteString(buildThorContext())
 	return sb.String()
 }
 
@@ -1424,6 +1425,7 @@ func handleIncomingMessage(token string, msg *struct {
 		}
 
 		reply, err := callGeminiAI(userChatID, text, audioBytes)
+		reply = processThorGeminiReply(reply, userName)
 		if err != nil {
 			addLog("WARN", fmt.Sprintf("Erro IA Gemini: %v", err))
 			sendTelegramMessage(token, userChatID, fmt.Sprintf("⚠️ Erro ao consultar IA: %v", err), nil)
@@ -2387,6 +2389,7 @@ tap_action:
 
 func main() {
 	loadSettings()
+	initThorDB()
 	addLog("INFO", fmt.Sprintf("Iniciando IABoT v%s...", AppVersion))
 	settingsMu.RLock()
 	curToken := settings.TelegramBotToken
