@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	AppVersion       = "1.4.5"
+	AppVersion       = "1.5.0"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
