@@ -1,8 +1,8 @@
 FROM golang:alpine AS builder
 WORKDIR /src
 COPY go.mod ./
-COPY main.go .
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o iabot main.go
+COPY *.go ./
+RUN go mod tidy && CGO_ENABLED=0 go build -ldflags="-s -w" -o iabot .
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata
