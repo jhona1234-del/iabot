@@ -777,7 +777,7 @@ func generateTTSAudio(text string) ([]byte, error) {
 			"contents": []map[string]interface{}{
 				{
 					"parts": []map[string]string{
-						{"text": "Fale em português do Brasil com entonação natural, amigável e espontânea: " + cleanText},
+						{"text": cleanText},
 					},
 				},
 			},
@@ -826,8 +826,13 @@ func generateTTSAudio(text string) ([]byte, error) {
 			for _, p := range gResp.Candidates[0].Content.Parts {
 				if p.InlineData != nil && p.InlineData.Data != "" {
 					if pcmBytes, b64Err := base64.StdEncoding.DecodeString(p.InlineData.Data); b64Err == nil && len(pcmBytes) > 0 {
+						// Garante alinhamento par de 16-bit (evita estalo/chiado no último sample)
+						if len(pcmBytes)%2 != 0 {
+							pcmBytes = pcmBytes[:len(pcmBytes)-1]
+						}
 						wavBytes := pcmToWav(pcmBytes, 24000, 1, 16)
-						cmd := exec.Command("ffmpeg", "-y", "-f", "wav", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1")
+						// Reamostra para 48kHz (frequência nativa do Opus) e remove ruído residual no final
+						cmd := exec.Command("ffmpeg", "-y", "-f", "wav", "-i", "pipe:0", "-af", "aresample=48000,silenceremove=stop_periods=-1:stop_duration=0.05:stop_threshold=-45dB", "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1")
 						cmd.Stdin = bytes.NewReader(wavBytes)
 						var oggOut bytes.Buffer
 						cmd.Stdout = &oggOut
@@ -1036,8 +1041,9 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (s
 		return "🤖 A IA está desativada ou a chave do Gemini ainda não foi configurada no painel do IABoT.", nil
 	}
 
+	hasAudio := len(audioBytes) > 0
 	var parts []GeminiPart
-	if len(audioBytes) > 0 {
+	if hasAudio {
 		parts = append(parts, GeminiPart{
 			InlineData: &InlineDataPart{
 				MimeType: "audio/ogg",
@@ -1073,10 +1079,15 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (s
 
 	var lastErr error
 	for _, modelName := range modelsToTry {
-		var reqBody GeminiRequest
+		isGemma := strings.HasPrefix(strings.ToLower(modelName), "gemma")
 
-		// Modelos Gemma não aceitam o campo systemInstruction separado na API; injetamos no início do contexto
-		if strings.HasPrefix(strings.ToLower(modelName), "gemma") {
+		// Modelos Gemma não suportam áudio recebido; pula direto para os Gemini multimodais
+		if hasAudio && isGemma {
+			continue
+		}
+
+		var reqBody GeminiRequest
+		if isGemma {
 			gemmaContents := make([]GeminiContent, len(history))
 			copy(gemmaContents, history)
 			if len(gemmaContents) > 0 {
