@@ -104,10 +104,15 @@ func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistr
 	return comidaTotal, aguaTotal, ultimoRegistro
 }
 
-// Consulta o histórico dos últimos 7 dias agrupado por dia no SQLite
-func getThorWeeklySummary() string {
+type thorDiaResumo struct {
+	dia    string
+	comida float64
+	agua   float64
+}
+
+func queryThorLast7Days() ([]thorDiaResumo, float64, float64) {
 	if thorDB == nil {
-		return ""
+		return nil, 0, 0
 	}
 
 	dataCorte := nowLocalTime().AddDate(0, 0, -6).Format("2006-01-02")
@@ -122,50 +127,77 @@ func getThorWeeklySummary() string {
 	`, dataCorte)
 	if err != nil {
 		thorDBMu.Unlock()
-		return ""
+		return nil, 0, 0
 	}
 	defer rows.Close()
 
-	type diaResumo struct {
-		comida float64
-		agua   float64
-	}
-	porDia := make(map[string]*diaResumo)
+	porDia := make(map[string]*thorDiaResumo)
 	var diasOrdenados []string
-	var totalComida7d, totalAgua7d float64
+	var totalComida, totalAgua float64
 
 	for rows.Next() {
 		var dia, tipo string
 		var soma float64
 		if err := rows.Scan(&dia, &tipo, &soma); err == nil {
 			if _, ok := porDia[dia]; !ok {
-				porDia[dia] = &diaResumo{}
+				porDia[dia] = &thorDiaResumo{dia: dia}
 				diasOrdenados = append(diasOrdenados, dia)
 			}
 			if tipo == "comida" {
 				porDia[dia].comida += soma
-				totalComida7d += soma
+				totalComida += soma
 			} else if tipo == "agua" {
 				porDia[dia].agua += soma
-				totalAgua7d += soma
+				totalAgua += soma
 			}
 		}
 	}
 	thorDBMu.Unlock()
 
-	qtdDias := len(diasOrdenados)
+	var lista []thorDiaResumo
+	for _, d := range diasOrdenados {
+		lista = append(lista, *porDia[d])
+	}
+	return lista, totalComida, totalAgua
+}
+
+func getThorWeeklySummary() string {
+	dias, totalComida, totalAgua := queryThorLast7Days()
+	qtdDias := len(dias)
 	if qtdDias == 0 {
-		return "- Histórico últimos 7 dias: Nenhum registro encontrado ainda.\n"
+		return "- Histórico últimos 7 dias no banco SQLite: Nenhum registro encontrado ainda.\n"
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("- Resumo últimos 7 dias (%d dia(s) com registro):\n", qtdDias))
-	sb.WriteString(fmt.Sprintf("  * Total acumulado: %.0fg de comida | %.0fml de água\n", totalComida7d, totalAgua7d))
-	sb.WriteString(fmt.Sprintf("  * Média por dia registrado (%d dias): %.1fg/dia de comida | %.1fml/dia de água\n", qtdDias, totalComida7d/float64(qtdDias), totalAgua7d/float64(qtdDias)))
-	sb.WriteString("  * Detalhamento diário:\n")
-	for _, d := range diasOrdenados {
-		r := porDia[d]
-		sb.WriteString(fmt.Sprintf("    - %s: %.0fg comida, %.0fml água\n", d, r.comida, r.agua))
+	sb.WriteString(fmt.Sprintf("- DADOS REAIS DO BANCO SQLITE (ÚLTIMOS 7 DIAS - %d dia(s) com registros):\n", qtdDias))
+	sb.WriteString(fmt.Sprintf("  * Soma total dos %d dias: %.0fg de comida | %.0fml de água\n", qtdDias, totalComida, totalAgua))
+	sb.WriteString(fmt.Sprintf("  * Média diária calculada (%d dias): %.1fg/dia de comida | %.1fml/dia de água\n", qtdDias, totalComida/float64(qtdDias), totalAgua/float64(qtdDias)))
+	sb.WriteString("  * Valores individuais por dia (use EXATAMENTE estes valores quando o usuário pedir dia a dia ou média):\n")
+	for _, r := range dias {
+		sb.WriteString(fmt.Sprintf("    - Dia %s: %.0fg de comida | %.0fml de água\n", r.dia, r.comida, r.agua))
+	}
+	return sb.String()
+}
+
+// Relatório direto em HTML para o comando /thor (sem depender da IA)
+func formatThorDirectReport() string {
+	comidaHoje, aguaHoje, ultimo := getThorTodayTotals()
+	dias, totalComida, totalAgua := queryThorLast7Days()
+
+	var sb strings.Builder
+	sb.WriteString("🐶 <b>Relatório do Thor (Banco SQLite)</b>\n\n")
+	sb.WriteString(fmt.Sprintf("📅 <b>Hoje (%s):</b>\n• Comida: <b>%.0fg</b>\n• Água: <b>%.0fml</b>\n", nowLocalString()[:10], comidaHoje, aguaHoje))
+	if ultimo != "" {
+		sb.WriteString(fmt.Sprintf("• Último: <i>%s</i>\n", ultimo))
+	}
+
+	qtdDias := len(dias)
+	if qtdDias > 0 {
+		sb.WriteString(fmt.Sprintf("\n📊 <b>Últimos 7 dias (%d dia(s) registrados):</b>\n", qtdDias))
+		for _, r := range dias {
+			sb.WriteString(fmt.Sprintf("• <code>%s</code>: %.0fg comida | %.0fml água\n", r.dia, r.comida, r.agua))
+		}
+		sb.WriteString(fmt.Sprintf("\n📈 <b>Média diária:</b> %.1fg comida/dia | %.1fml água/dia", totalComida/float64(qtdDias), totalAgua/float64(qtdDias)))
 	}
 	return sb.String()
 }
@@ -213,12 +245,13 @@ func buildThorContext() string {
 	resumoSemanal := getThorWeeklySummary()
 
 	var sb strings.Builder
-	sb.WriteString("\n\nCONTROLE DE ALIMENTAÇÃO DO CACHORRO THOR:\n")
-	sb.WriteString(fmt.Sprintf("- Hoje (%s) o Thor já comeu: %.0fg | Bebeu: %.0fml\n", nowLocalString()[:10], comida, agua))
+	sb.WriteString("\n\nCONTROLE DE ALIMENTAÇÃO DO CACHORRO THOR (FONTE OFICIAL):\n")
+	sb.WriteString(fmt.Sprintf("- Hoje (%s): %.0fg de comida | %.0fml de água\n", nowLocalString()[:10], comida, agua))
 	if ultimo != "" {
 		sb.WriteString(fmt.Sprintf("- Último registro: %s\n", ultimo))
 	}
 	sb.WriteString(resumoSemanal)
+	sb.WriteString("- INSTRUÇÃO OBRIGATÓRIA DE CONSULTA: Se o usuário perguntar sobre histórico, dias anteriores ou médias semanais do Thor, IGNORE mensagens antigas do chat e responda listando CADA DIA individualmente a partir da lista 'Valores individuais por dia' acima, seguido da média diária.\n")
 	sb.WriteString("- REGRA DE REGISTRO: Sempre que o usuário informar que deu comida, patê, ração ou água para o Thor, confirme amigavelmente na resposta E inclua no final exato da sua mensagem a tag oculta: [[THOR_LOG:tipo:quantidade:unidade:observacao]] onde tipo é 'comida' ou 'agua', quantidade é apenas número, unidade é 'g' ou 'ml'. Exemplo: [[THOR_LOG:comida:20:g:patê]]\n")
 	return sb.String()
 }
