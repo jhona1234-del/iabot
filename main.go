@@ -532,27 +532,43 @@ func fetchBotInfo(token string) {
 	if token == "" {
 		return
 	}
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", token)
-	resp, err := httpClient.Get(url)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	var res struct {
-		OK     bool `json:"ok"`
-		Result struct {
-			FirstName string `json:"first_name"`
-			Username  string `json:"username"`
-		} `json:"result"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err == nil && res.OK {
-		settingsMu.Lock()
-		settings.BotUsername = res.Result.Username
-		if (settings.BotName == "" || settings.BotName == "Herbie") && res.Result.FirstName != "" {
-			settings.BotName = res.Result.FirstName
+	urlMe := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", token)
+	resp, err := httpClient.Get(urlMe)
+	if err == nil {
+		defer resp.Body.Close()
+		var res struct {
+			OK     bool `json:"ok"`
+			Result struct {
+				FirstName string `json:"first_name"`
+				Username  string `json:"username"`
+			} `json:"result"`
 		}
-		settingsMu.Unlock()
-		_ = saveSettings()
+		if err := json.NewDecoder(resp.Body).Decode(&res); err == nil && res.OK {
+			settingsMu.Lock()
+			settings.BotUsername = res.Result.Username
+			if (settings.BotName == "" || settings.BotName == "Herbie") && res.Result.FirstName != "" {
+				settings.BotName = res.Result.FirstName
+			}
+			settingsMu.Unlock()
+			_ = saveSettings()
+		}
+	}
+
+	// Registra o menu nativo de comandos (/) no Telegram
+	commandsPayload, _ := json.Marshal(map[string]interface{}{
+		"commands": []map[string]string{
+			{"command": "voz", "description": "Alterar resposta entre áudio, texto ou automático"},
+			{"command": "thor", "description": "Resumo diário e semanal de comida e água do Thor"},
+			{"command": "status", "description": "Ver luzes ligadas e status do sistema"},
+			{"command": "tunel", "description": "Ver link HTTPS e Peer ID do túnel P2P"},
+			{"command": "usuarios", "description": "Gerenciar usuários autorizados (Admin)"},
+			{"command": "ajuda", "description": "Listar comandos disponíveis"},
+		},
+	})
+	urlCmds := fmt.Sprintf("https://api.telegram.org/bot%s/setMyCommands", token)
+	cmdResp, cmdErr := httpClient.Post(urlCmds, "application/json", bytes.NewBuffer(commandsPayload))
+	if cmdErr == nil {
+		_ = cmdResp.Body.Close()
 	}
 }
 
@@ -1190,7 +1206,39 @@ func handleCallbackQuery(token string, cb *struct {
 	callerID := fmt.Sprintf("%d", cb.From.ID)
 	settingsMu.RLock()
 	adminID := settings.AdminChatID
+	callerUser, callerExists := settings.TelegramUsers[callerID]
+	isAuthorized := (callerID == adminID) || (callerExists && (callerUser.Status == "admin" || callerUser.Status == "allowed"))
 	settingsMu.RUnlock()
+
+	if strings.HasPrefix(cb.Data, "voice_mode:") {
+		if !isAuthorized {
+			answerCallbackQuery(token, cb.ID, "Acesso não autorizado.")
+			return
+		}
+		mode := strings.TrimPrefix(cb.Data, "voice_mode:")
+		var label string
+		switch mode {
+		case "auto":
+			label = "🎙️ Automático (Áudio se mandar áudio)"
+		case "always":
+			label = "🔊 Sempre Áudio"
+		case "never":
+			label = "💬 Sempre Texto"
+		default:
+			answerCallbackQuery(token, cb.ID, "Modo inválido.")
+			return
+		}
+
+		settingsMu.Lock()
+		settings.VoiceResponseMode = mode
+		settingsMu.Unlock()
+		_ = saveSettings()
+
+		addLog("INFO", fmt.Sprintf("Modo de voz alterado para [%s] via Telegram (%s)", mode, callerID))
+		answerCallbackQuery(token, cb.ID, "Modo atualizado!")
+		_ = sendTelegramMessage(token, callerID, fmt.Sprintf("✅ <b>Modo de resposta atualizado:</b>\n%s", label), nil)
+		return
+	}
 
 	if callerID != adminID {
 		answerCallbackQuery(token, cb.ID, "Apenas o Administrador pode executar esta ação.")
@@ -1280,7 +1328,7 @@ func handleIncomingMessage(token string, msg *struct {
 		settingsMu.Unlock()
 		_ = saveSettings()
 		addLog("INFO", fmt.Sprintf("Novo Administrador configurado: %s (%s)", userName, userChatID))
-		welcomeAdmin := fmt.Sprintf("👑 <b>Bem-vindo, Administrador!</b>\n\nVocê é o administrador principal do <b>%s</b>.\n\nComandos disponíveis:\n• <code>/status</code> - Ver status e luzes ligadas\n• <code>/usuarios</code> - Listar usuários autorizados\n• <code>/aprovar &lt;id&gt; [Nome]</code> - Autorizar usuário\n• <code>/bloquear &lt;id&gt;</code> - Bloquear usuário\n\n💡 Você também pode dizer ou mandar áudio com <i>\"ligar luz da sala\"</i> ou <i>\"apagar abajur\"</i>!", botName)
+		welcomeAdmin := fmt.Sprintf("👑 <b>Bem-vindo, Administrador!</b>\n\nVocê é o administrador principal do <b>%s</b>.\n\nComandos disponíveis:\n• <code>/voz</code> - Alternar resposta entre áudio e texto\n• <code>/thor</code> - Resumo de comida e água do Thor\n• <code>/status</code> - Ver status e luzes ligadas\n• <code>/usuarios</code> - Listar usuários autorizados", botName)
 		sendTelegramMessage(token, userChatID, welcomeAdmin, nil)
 		updateSupervisorSensor()
 		return
@@ -1432,8 +1480,59 @@ func handleIncomingMessage(token string, msg *struct {
 	}
 
 	if text == "/start" || text == "/ajuda" {
-		reply := fmt.Sprintf("👋 <b>Olá, %s!</b>\n\nEu sou o <b>%s</b>, assistente inteligente da casa.\nVocê pode:\n• Comandar a casa: <i>\"ligar luz da sala\"</i>, <i>\"apagar abajur\"</i>\n• Ver resumo do Thor (7 dias): <code>/thor</code>\n• Ver status da casa: <code>/status</code>\n• Ver túnel P2P e links: <code>/tunel</code>\n• Bater papo por texto ou mensagem de voz!", html.EscapeString(userName), botName)
+		reply := fmt.Sprintf("👋 <b>Olá, %s!</b>\n\nEu sou o <b>%s</b>, assistente inteligente da casa.\nVocê pode:\n• Escolher áudio ou texto: <code>/voz</code> (ou <code>/audio</code> / <code>/texto</code>)\n• Comandar a casa: <i>\"ligar luz da sala\"</i>, <i>\"apagar abajur\"</i>\n• Ver resumo do Thor (7 dias): <code>/thor</code>\n• Ver status da casa: <code>/status</code>\n• Ver túnel P2P e links: <code>/tunel</code>", html.EscapeString(userName), botName)
 		sendTelegramMessage(token, userChatID, reply, nil)
+		return
+	}
+
+	// Controle do modo de resposta por Voz / Texto diretamente no Telegram
+	cmdLower := strings.ToLower(strings.TrimSpace(text))
+	if cmdLower == "/voz" || cmdLower == "/audio" || cmdLower == "/áudio" || cmdLower == "/texto" ||
+		strings.HasPrefix(cmdLower, "/voz ") {
+
+		newMode := ""
+		newLabel := ""
+
+		switch cmdLower {
+		case "/audio", "/áudio", "/voz audio", "/voz áudio", "/voz sempre":
+			newMode = "always"
+			newLabel = "🔊 Sempre Áudio"
+		case "/texto", "/voz texto", "/voz nunca":
+			newMode = "never"
+			newLabel = "💬 Sempre Texto"
+		case "/voz auto", "/voz automatico", "/voz automático":
+			newMode = "auto"
+			newLabel = "🎙️ Automático (Áudio se mandar áudio)"
+		}
+
+		if newMode != "" {
+			settingsMu.Lock()
+			settings.VoiceResponseMode = newMode
+			settingsMu.Unlock()
+			_ = saveSettings()
+			addLog("INFO", fmt.Sprintf("Modo de voz alterado para [%s] por %s", newMode, userName))
+			sendTelegramMessage(token, userChatID, fmt.Sprintf("✅ <b>Modo de resposta alterado para:</b>\n%s", newLabel), nil)
+			return
+		}
+
+		currentLabel := "🎙️ Automático (Áudio se mandar áudio)"
+		if voiceMode == "always" {
+			currentLabel = "🔊 Sempre Áudio"
+		} else if voiceMode == "never" {
+			currentLabel = "💬 Sempre Texto"
+		}
+
+		markup := &InlineKeyboardMarkup{
+			InlineKeyboard: [][]InlineKeyboardButton{
+				{{Text: "🎙️ Automático (Áudio p/ Áudio)", CallbackData: "voice_mode:auto"}},
+				{
+					{Text: "🔊 Sempre Áudio", CallbackData: "voice_mode:always"},
+					{Text: "💬 Sempre Texto", CallbackData: "voice_mode:never"},
+				},
+			},
+		}
+		msgVoz := fmt.Sprintf("🗣️ <b>Modo de Resposta do %s</b>\n\n• <b>Atual:</b> %s\n\nToque em uma opção abaixo ou envie <code>/audio</code>, <code>/texto</code> ou <code>/voz auto</code>:", botName, currentLabel)
+		sendTelegramMessage(token, userChatID, msgVoz, markup)
 		return
 	}
 
