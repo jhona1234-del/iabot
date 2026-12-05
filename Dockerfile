@@ -1,7 +1,7 @@
 FROM golang:alpine AS builder
 WORKDIR /src
 COPY go.mod ./
-COPY *.go ./
+COPY *.go *.html ./
 RUN go mod tidy && CGO_ENABLED=0 go build -ldflags="-s -w" -o iabot .
 
 FROM alpine:3.20
