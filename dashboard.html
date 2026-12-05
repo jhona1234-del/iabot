@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>IABoT - Assistente Inteligente</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --card-bg: #131c2e;
+      --border: #22324d;
+      --primary: #06b6d4;
+      --primary-hover: #0891b2;
+      --accent: #a855f7;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    body { background-color: var(--bg); color: var(--text); padding: 20px; line-height: 1.5; }
+    .container { max-width: 950px; margin: 0 auto; }
+    .header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
+    .header-title { display: flex; align-items: center; gap: 14px; }
+    .header-title h1 { font-size: 24px; font-weight: 700; background: linear-gradient(135deg, #06b6d4, #a855f7); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 600; }
+    .badge-online { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+    .badge-admin { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .badge-allowed { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+    .badge-pending { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+    .nav-tabs { display: flex; gap: 8px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
+    .tab-btn { background: none; border: none; color: var(--text-muted); font-size: 14px; font-weight: 600; padding: 8px 16px; border-radius: 8px; cursor: pointer; transition: all 0.2s; }
+    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+    .tab-btn.active { color: #fff; background: var(--primary); }
+    .tab-content { display: none; }
+    .tab-content.active { display: block; }
+    .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 20px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3); }
+    .card-title { font-size: 16px; font-weight: 600; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; }
+    .form-group { margin-bottom: 16px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--text-muted); }
+    input[type="text"], input[type="password"], select, textarea { width: 100%; background: #070b13; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; color: #fff; font-size: 14px; }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary); }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 18px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; border: none; transition: 0.2s; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-success { background: var(--success); color: #fff; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .table-container { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+    th { padding: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border); font-size: 12px; text-transform: uppercase; }
+    td { padding: 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
+    .code-block { background: #070b13; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: monospace; font-size: 13px; color: #38bdf8; position: relative; white-space: pre-wrap; word-break: break-all; margin-top: 10px; }
+    .copy-btn { position: absolute; top: 10px; right: 10px; background: rgba(255, 255, 255, 0.1); border: none; color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 11px; cursor: pointer; }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.2); }
+    .step-box { background: rgba(6, 182, 212, 0.08); border-left: 4px solid var(--primary); padding: 12px 16px; border-radius: 0 8px 8px 0; margin-bottom: 14px; font-size: 14px; }
+    .step-num { font-weight: bold; color: #06b6d4; margin-right: 6px; }
+    .entity-item { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.06); gap: 10px; }
+    .entity-item:hover { background: rgba(255,255,255,0.03); }
+    .toast { position: fixed; bottom: 20px; right: 20px; background: #059669; color: #fff; padding: 12px 20px; border-radius: 8px; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.5); opacity: 0; pointer-events: none; transition: 0.3s; z-index: 100; }
+    .toast.show { opacity: 1; pointer-events: auto; }
+    @media (max-width: 640px) {
+      .grid-2 { grid-template-columns: 1fr !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="header-title">
+        <span style="font-size: 34px;">🤖</span>
+        <div>
+          <h1>IABoT Assistant</h1>
+          <p style="font-size: 13px; color: var(--text-muted);">Telegram Bot &amp; Gemini AI para Home Assistant</p>
+        </div>
+      </div>
+      <div>
+        <span class="badge badge-online" id="status-badge">● Online v{{APP_VERSION}}</span>
+      </div>
+    </div>
+
+    <div class="nav-tabs">
+      <button class="tab-btn active" onclick="switchTab('tab-settings', this)">⚙️ Configurações &amp; Voz</button>
+      <button class="tab-btn" onclick="switchTab('tab-entities', this)">🏠 Entidades HA</button>
+      <button class="tab-btn" onclick="switchTab('tab-users', this)">👥 Usuários do Telegram</button>
+      <button class="tab-btn" onclick="switchTab('tab-cards', this)">📱 Cards Mushroom</button>
+      <button class="tab-btn" onclick="switchTab('tab-logs', this)">📋 Logs do Sistema</button>
+    </div>
+
+    <!-- TAB 1: Configurações -->
+    <div id="tab-settings" class="tab-content active">
+      <div id="bot-actions-bar" style="display: none; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; align-items: center;">
+        <a id="bot-chat-btn" href="https://t.me/BotFather" target="_blank" class="btn btn-primary">💬 Conversar com o Bot no Telegram</a>
+        <a href="https://t.me/BotFather" target="_blank" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;">⚙️ Gerenciar Bot no @BotFather</a>
+        <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleBotFatherTutorial()">❓ Guia @BotFather (Ajuda)</button>
+      </div>
+
+      <div id="botfather-tutorial" class="card" style="display: none;">
+        <div class="card-title">
+          <span>🚀 Como Criar seu Bot no Telegram com o @BotFather</span>
+          <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleBotFatherTutorial()">✕ Fechar</button>
+        </div>
+        <div class="step-box"><span class="step-num">1.</span> Abra o <a href="https://t.me/BotFather" target="_blank" style="color: #06b6d4; text-decoration: underline; font-weight: bold;">@BotFather no Telegram</a> e clique em <b>Iniciar</b>.</div>
+        <div class="step-box"><span class="step-num">2.</span> Digite <code>/newbot</code> e siga as instruções para obter seu token.</div>
+        <div class="step-box"><span class="step-num">3.</span> Cole o <b>HTTP API Token</b> no campo abaixo e salve!</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>🔑 Credenciais, Modelos &amp; Vozes Gemini</span>
+        </div>
+        <form id="settings-form" onsubmit="saveSettingsForm(event)">
+          <div class="form-group">
+            <label>Token HTTP API do Telegram Bot:</label>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <input type="password" id="telegram_bot_token" autocomplete="new-password" style="flex: 1;" placeholder="Cole aqui seu token do Telegram">
+              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="toggleTokenVisibility('telegram_bot_token', this)">👁️ Ver</button>
+              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="copyTokenValue('telegram_bot_token')" title="Copiar Token">📋</button>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>Chat ID do Administrador (Principal):</label>
+            <input type="text" id="admin_chat_id" placeholder="Ex: 123456789">
+          </div>
+
+          <div class="form-group">
+            <label>Chave de API do Google Gemini (IA):</label>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <input type="password" id="gemini_api_key" autocomplete="new-password" style="flex: 1;" placeholder="Cole aqui sua chave do Google AI Studio">
+              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="toggleTokenVisibility('gemini_api_key', this)">👁️ Ver</button>
+              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="copyTokenValue('gemini_api_key')" title="Copiar Chave">📋</button>
+            </div>
+          </div>
+
+          <div class="grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
+            <div class="form-group">
+              <label>Nome de Exibição do Bot:</label>
+              <input type="text" id="bot_name" value="Herbie">
+            </div>
+            <div class="form-group">
+              <label>Modelo Gemini Principal:</label>
+              <select id="gemini_model">
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (500 RPD / 15 RPM)</option>
+                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (500 RPD / 15 RPM)</option>
+                <option value="gemma-4-31b-it">gemma-4-31b-it (14.400 RPD / 30 RPM)</option>
+                <option value="gemini-3.8-flash">gemini-3.8-flash (20 RPD / 5 RPM)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>Fila de Fallback Automático (Tentativa Instantânea e Silenciosa):</label>
+            <input type="text" id="models_priority" value="gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash">
+            <small style="color: var(--text-muted); display: block; margin-top: 4px;">
+              💡 Soma até <b>15.420 requisições/dia</b> combinando Flash Lite (500+500), Gemma 4 31B (14.400) e 3.8 Flash (20).
+            </small>
+          </div>
+
+          <div class="grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
+            <div class="form-group">
+              <label>Modo de Resposta por Voz / Áudio no Telegram:</label>
+              <select id="voice_response_mode">
+                <option value="auto">🎙️ Áudio se eu mandar áudio (Recomendado)</option>
+                <option value="always">🔊 Responder sempre por áudio</option>
+                <option value="never">💬 Responder sempre por texto</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Voz do Gemini TTS (Também trocável via /voz):</label>
+              <select id="voice_name">
+                <option value="Aoede">👩 Aoede — Feminina (Espontânea / Natural)</option>
+                <option value="Kore">👩 Kore — Feminina (Clara / Firme)</option>
+                <option value="Zephyr">👩 Zephyr — Feminina (Animada / Brilhante)</option>
+                <option value="Leda">👩 Leda — Feminina (Leve / Suave)</option>
+                <option value="Puck">👨 Puck — Masculina (Descontraída / Amigável)</option>
+                <option value="Charon">👨 Charon — Masculina (Grave / Informativa)</option>
+                <option value="Fenrir">👨 Fenrir — Masculina (Enérgica / Expressiva)</option>
+                <option value="Orus">👨 Orus — Masculina (Firme / Direta)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+              <input type="checkbox" id="enable_ai" checked>
+              <span>Ativar Respostas Inteligentes com IA no Telegram</span>
+            </label>
+          </div>
+
+          <div class="form-group">
+            <label>Prompt de Personalidade do Sistema:</label>
+            <textarea id="system_prompt" rows="3"></textarea>
+          </div>
+
+          <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+            <button type="submit" class="btn btn-primary">💾 Salvar Configurações</button>
+            <button type="button" class="btn btn-success" onclick="testNotification()">🚀 Testar Envio no Telegram</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- TAB 2: Entidades HA -->
+    <div id="tab-entities" class="tab-content">
+      <div class="card">
+        <div class="card-title">
+          <span>🏠 Controle de Entidades Visíveis e Controláveis</span>
+          <button class="btn btn-sm btn-primary" onclick="loadEntities()">🔄 Recarregar Lista</button>
+        </div>
+        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 14px;">
+          Marque abaixo <b>apenas</b> as luzes e interruptores que o bot deve enxergar e controlar. Desmarque itens internos como <i>display do ar-condicionado</i>.
+        </p>
+
+        <div class="form-group" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+          <input type="text" id="entity-search" placeholder="🔍 Filtrar por nome ou ID (ex: cozinha, sala, display)..." oninput="renderEntitiesList()" style="flex: 1; min-width: 240px;">
+          <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleAllVisibleEntities(true)">Marcar visíveis</button>
+          <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleAllVisibleEntities(false)">Desmarcar visíveis</button>
+        </div>
+
+        <div id="entities-list-container" style="max-height: 420px; overflow-y: auto; background: #070b13; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px;">
+          <div style="padding: 16px; color: var(--text-muted);">Carregando entidades do Home Assistant...</div>
+        </div>
+
+        <button type="button" class="btn btn-primary" onclick="saveEntitiesFilter()">💾 Salvar Seleção de Entidades</button>
+      </div>
+    </div>
+
+    <!-- TAB 3: Usuários -->
+    <div id="tab-users" class="tab-content">
+      <div class="card">
+        <div class="card-title">
+          <span>👥 Controle de Usuários do Telegram</span>
+          <button class="btn btn-sm btn-primary" onclick="loadUsers()">🔄 Atualizar</button>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>Nome / Username</th>
+                <th>Chat ID</th>
+                <th>Status</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody id="users-table-body">
+              <tr><td colspan="4" style="text-align: center; color: var(--text-muted);">Carregando usuários...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: Cards Mushroom -->
+    <div id="tab-cards" class="tab-content">
+      <div class="card">
+        <div class="card-title"><span>Card 1: Notificação Rápida Personalizada (Estilo Mushroom)</span></div>
+        <div class="code-block" id="card-1">Carregando card personalizado...<button class="copy-btn" onclick="copySnippet('card-1')">Copiar</button></div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Card 2: Grade de Mensagens com 1 Toque</span></div>
+        <div class="code-block" id="card-2">Carregando grade de avisos...<button class="copy-btn" onclick="copySnippet('card-2')">Copiar</button></div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Card 3: Status IABoT &amp; Atalho para Ingress</span></div>
+        <div class="code-block" id="card-3">type: custom:mushroom-template-card
+primary: IABoT
+secondary: >-
+  👥 {{ state_attr('sensor.iabot_status', 'active_users') | default(1) }} usuários · 
+  {{ state_attr('sensor.iabot_status', 'messages_sent') | default(0) }} enviadas
+icon: mdi:robot-happy
+icon_color: light-blue
+multiline_secondary: true
+tap_action:
+  action: navigate
+  navigation_path: /iabot<button class="copy-btn" onclick="copySnippet('card-3')">Copiar</button></div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>⚙️ Configuração da Ação no configuration.yaml</span></div>
+        <div class="code-block" id="yaml-conf">rest_command:
+  iabot_telegram:
+    url: "http://127.0.0.1:8099/api/send_telegram"
+    method: POST
+    headers:
+      content-type: "application/json"
+    payload: '{"message": "{{ message }}", "target": "{{ target | default('todos') }}"}'<button class="copy-btn" onclick="copySnippet('yaml-conf')">Copiar</button></div>
+      </div>
+    </div>
+
+    <!-- TAB 5: Logs -->
+    <div id="tab-logs" class="tab-content">
+      <div class="card">
+        <div class="card-title">
+          <span>📋 Registro de Atividades Recentes</span>
+          <button class="btn btn-sm btn-primary" onclick="loadLogs()">🔄 Atualizar</button>
+        </div>
+        <div id="logs-container" style="max-height: 400px; overflow-y: auto; font-family: monospace; font-size: 12px; background: #070b13; padding: 12px; border-radius: 8px;">
+          Carregando logs...
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast">Ação concluída com sucesso!</div>
+
+  <script>
+    let allHAEntities = [];
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.innerText = msg;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 3000);
+    }
+
+    function switchTab(tabId, btnEl) {
+      document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+      document.getElementById(tabId).classList.add('active');
+      if (btnEl) btnEl.classList.add('active');
+      if (tabId === 'tab-entities') loadEntities();
+      if (tabId === 'tab-users') loadUsers();
+      if (tabId === 'tab-logs') loadLogs();
+    }
+
+    async function loadEntities() {
+      try {
+        const res = await fetch('./api/ha_entities');
+        const data = await res.json();
+        allHAEntities = data.entities || [];
+        renderEntitiesList();
+      } catch (e) {
+        document.getElementById('entities-list-container').innerHTML = '<div style="padding:16px;color:#f87171;">Erro ao carregar entidades do HA.</div>';
+      }
+    }
+
+    function renderEntitiesList() {
+      const container = document.getElementById('entities-list-container');
+      const term = (document.getElementById('entity-search').value || '').toLowerCase();
+      const filtered = allHAEntities.filter(e =>
+        e.entity_id.toLowerCase().includes(term) || e.friendly_name.toLowerCase().includes(term)
+      );
+
+      if (filtered.length === 0) {
+        container.innerHTML = '<div style="padding:16px;color:var(--text-muted);">Nenhuma entidade encontrada.</div>';
+        return;
+      }
+
+      container.innerHTML = filtered.map(e => {
+        const stateColor = e.state === 'on' ? '#34d399' : '#94a3b8';
+        return `<label class="entity-item" style="cursor:pointer;margin:0;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <input type="checkbox" ${e.allowed ? 'checked' : ''} onchange="toggleSingleEntity('${e.entity_id}', this.checked)">
+            <div>
+              <div style="color:#fff;font-weight:600;font-size:13px;">${escapeHtml(e.friendly_name)}</div>
+              <div style="color:var(--text-muted);font-family:monospace;font-size:11px;">${escapeHtml(e.entity_id)}</div>
+            </div>
+          </div>
+          <span style="font-size:11px;font-weight:600;color:${stateColor};">${e.state.toUpperCase()}</span>
+        </label>`;
+      }).join('');
+    }
+
+    function toggleSingleEntity(entityId, checked) {
+      const item = allHAEntities.find(e => e.entity_id === entityId);
+      if (item) item.allowed = checked;
+    }
+
+    function toggleAllVisibleEntities(checked) {
+      const term = (document.getElementById('entity-search').value || '').toLowerCase();
+      allHAEntities.forEach(e => {
+        if (e.entity_id.toLowerCase().includes(term) || e.friendly_name.toLowerCase().includes(term)) {
+          e.allowed = checked;
+        }
+      });
+      renderEntitiesList();
+    }
+
+    async function saveEntitiesFilter() {
+      const allowed = allHAEntities.filter(e => e.allowed).map(e => e.entity_id);
+      try {
+        const res = await fetch('./api/ha_entities', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ use_entity_filter: true, allowed_entities: allowed })
+        });
+        const d = await res.json();
+        if (d.success) showToast('✅ ' + allowed.length + ' entidades salvas no filtro!');
+      } catch (e) {
+        alert('Erro ao salvar entidades: ' + e);
+      }
+    }
+
+    function toggleBotFatherTutorial() {
+      const el = document.getElementById('botfather-tutorial');
+      el.style.display = (el.style.display === 'none' || el.style.display === '') ? 'block' : 'none';
+    }
+
+    function updateBotActions(d) {
+      const hasToken = !!d.has_token;
+      const botName = d.bot_name || 'Herbie';
+      const botUsername = d.bot_username || '';
+      const tutorial = document.getElementById('botfather-tutorial');
+      const actionsBar = document.getElementById('bot-actions-bar');
+      const chatBtn = document.getElementById('bot-chat-btn');
+
+      if (hasToken) {
+        tutorial.style.display = 'none';
+        actionsBar.style.display = 'flex';
+        if (botUsername) {
+          chatBtn.innerText = '💬 Abrir ' + botName + ' (@' + botUsername + ') no Telegram';
+          chatBtn.href = 'https://t.me/' + botUsername;
+        } else {
+          chatBtn.innerText = '💬 Abrir ' + botName + ' no Telegram';
+          chatBtn.href = 'https://t.me/BotFather';
+        }
+      } else {
+        tutorial.style.display = 'block';
+        actionsBar.style.display = 'none';
+      }
+    }
+
+    function updateDynamicCards(users) {
+      const approved = (users || []).filter(u => u.status === 'admin' || u.status === 'allowed');
+      let targetUser = 'Familia';
+      if (approved.length > 1) targetUser = approved[1].name || approved[1].username || 'Familia';
+      else if (approved.length > 0) targetUser = approved[0].name || approved[0].username || 'Familia';
+
+      const card1 = `type: custom:mushroom-template-card
+primary: Avisar ${targetUser}
+secondary: >-
+  Toque = "Chegando!" | Segure = Digitar
+icon: mdi:send-circle
+icon_color: green
+multiline_secondary: true
+tap_action:
+  action: perform-action
+  perform_action: rest_command.iabot_telegram
+  data:
+    target: ${targetUser}
+    message: 🚗 Estou a caminho de casa agora!`;
+      const c1El = document.getElementById('card-1');
+      if (c1El) c1El.innerHTML = card1 + '<button class="copy-btn" onclick="copySnippet(\'card-1\')">Copiar</button>';
+
+      const card2 = `type: grid
+columns: 3
+square: false
+cards:
+  - type: custom:mushroom-template-card
+    primary: Chegando!
+    icon: mdi:car-hatchback
+    icon_color: green
+    tap_action:
+      action: perform-action
+      perform_action: rest_command.iabot_telegram
+      data:
+        target: todos
+        message: 🚗 Estou a caminho de casa agora!
+
+  - type: custom:mushroom-template-card
+    primary: Recado
+    icon: mdi:message-text
+    icon_color: amber
+    tap_action:
+      action: perform-action
+      perform_action: rest_command.iabot_telegram
+      data:
+        target: ${targetUser}
+        message: 🛒 Precisa de algo do mercado?
+
+  - type: custom:mushroom-template-card
+    primary: Boa Noite
+    icon: mdi:weather-night
+    icon_color: indigo
+    tap_action:
+      action: perform-action
+      perform_action: rest_command.iabot_telegram
+      data:
+        target: todos
+        message: 🌙 Casa em modo descanso. Boa noite!`;
+      const c2El = document.getElementById('card-2');
+      if (c2El) c2El.innerHTML = card2 + '<button class="copy-btn" onclick="copySnippet(\'card-2\')">Copiar</button>';
+    }
+
+    async function loadSettings() {
+      try {
+        const res = await fetch('./api/settings');
+        const d = await res.json();
+        document.getElementById('bot_name').value = d.bot_name || 'Herbie';
+        document.getElementById('admin_chat_id').value = d.admin_chat_id || '';
+        document.getElementById('gemini_model').value = d.gemini_model || 'gemini-3.5-flash-lite';
+        document.getElementById('models_priority').value = d.models_priority || 'gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash';
+        document.getElementById('voice_response_mode').value = d.voice_response_mode || 'auto';
+        document.getElementById('voice_name').value = d.voice_name || 'Aoede';
+        document.getElementById('enable_ai').checked = d.enable_ai !== false;
+        document.getElementById('system_prompt').value = d.system_prompt || '';
+        if (d.telegram_bot_token) document.getElementById('telegram_bot_token').value = d.telegram_bot_token;
+        if (d.gemini_api_key) document.getElementById('gemini_api_key').value = d.gemini_api_key;
+        updateBotActions(d);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function toggleTokenVisibility(inputId, btn) {
+      const input = document.getElementById(inputId);
+      if (input.type === 'password') {
+        input.type = 'text';
+        btn.innerText = '🙈 Ocultar';
+      } else {
+        input.type = 'password';
+        btn.innerText = '👁️ Ver';
+      }
+    }
+
+    function copyTokenValue(inputId) {
+      const val = document.getElementById(inputId).value;
+      if (!val) return alert('Nenhum valor para copiar.');
+      navigator.clipboard.writeText(val).then(() => showToast('Copiado com sucesso!'));
+    }
+
+    async function saveSettingsForm(e) {
+      e.preventDefault();
+      const payload = {
+        bot_name: document.getElementById('bot_name').value,
+        admin_chat_id: document.getElementById('admin_chat_id').value,
+        gemini_model: document.getElementById('gemini_model').value,
+        models_priority: document.getElementById('models_priority').value,
+        voice_response_mode: document.getElementById('voice_response_mode').value,
+        voice_name: document.getElementById('voice_name').value,
+        enable_ai: document.getElementById('enable_ai').checked,
+        system_prompt: document.getElementById('system_prompt').value,
+        telegram_bot_token: document.getElementById('telegram_bot_token').value,
+        gemini_api_key: document.getElementById('gemini_api_key').value
+      };
+      try {
+        const res = await fetch('./api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const d = await res.json();
+        if (d.success) {
+          showToast('Configurações salvas com sucesso!');
+          loadSettings();
+        }
+      } catch (e) {
+        alert('Erro ao salvar: ' + e);
+      }
+    }
+
+    async function loadUsers() {
+      try {
+        const res = await fetch('./api/users');
+        const users = await res.json();
+        const tbody = document.getElementById('users-table-body');
+        if (!users || users.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: var(--text-muted);">Nenhum usuário detectado ainda.</td></tr>';
+          return;
+        }
+        updateDynamicCards(users);
+        tbody.innerHTML = users.map(u => {
+          let badgeClass = 'badge-allowed';
+          if (u.status === 'admin') badgeClass = 'badge-admin';
+          if (u.status === 'pending' || u.status === 'blocked') badgeClass = 'badge-pending';
+
+          let btns = '';
+          if (u.status === 'pending') btns += `<button class="btn btn-sm btn-success" onclick="userAction('approve', '${u.chat_id}')">Aprovar</button> `;
+          if (u.status !== 'blocked' && u.status !== 'admin') btns += `<button class="btn btn-sm btn-danger" onclick="userAction('block', '${u.chat_id}')">Bloquear</button> `;
+          if (u.status === 'blocked') btns += `<button class="btn btn-sm btn-success" onclick="userAction('approve', '${u.chat_id}')">Desbloquear</button> `;
+
+          return `<tr>
+            <td><b>${escapeHtml(u.name || 'Desconhecido')}</b> ${u.username ? '@' + escapeHtml(u.username) : ''}</td>
+            <td><code>${u.chat_id}</code></td>
+            <td><span class="badge ${badgeClass}">${u.status.toUpperCase()}</span></td>
+            <td>${btns}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function userAction(action, chatId) {
+      try {
+        await fetch('./api/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: action, chat_id: chatId })
+        });
+        showToast('Ação concluída!');
+        loadUsers();
+      } catch (e) {
+        alert(e);
+      }
+    }
+
+    async function testNotification() {
+      try {
+        const res = await fetch('./api/test_notification', { method: 'POST' });
+        const d = await res.json();
+        if (d.success) showToast('✅ Mensagem enviada com sucesso ao Telegram!');
+        else alert('Erro: ' + (d.error || 'Falha desconhecida'));
+      } catch (e) {
+        alert('Erro: ' + e);
+      }
+    }
+
+    async function loadLogs() {
+      try {
+        const res = await fetch('./api/logs');
+        const logs = await res.json();
+        const container = document.getElementById('logs-container');
+        if (!logs || logs.length === 0) {
+          container.innerHTML = '<span style="color: var(--text-muted)">Sem registros no momento.</span>';
+          return;
+        }
+        container.innerHTML = logs.map(l => {
+          let color = '#06b6d4';
+          if (l.type === 'WARN') color = '#f59e0b';
+          if (l.type === 'IA') color = '#a855f7';
+          if (l.type === 'HA') color = '#10b981';
+          if (l.type === 'VOICE') color = '#ec4899';
+          return `<div style="margin-bottom: 4px;"><span style="color: var(--text-muted)">[${l.timestamp}]</span> <b style="color: ${color}">[${l.type}]</b> ${escapeHtml(l.message)}</div>`;
+        }).join('');
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function copySnippet(elementId) {
+      const text = document.getElementById(elementId).innerText.replace('Copiar', '').trim();
+      navigator.clipboard.writeText(text).then(() => showToast('Copiado para a área de transferência!'));
+    }
+
+    function escapeHtml(str) {
+      return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      loadSettings();
+      loadUsers();
+      setInterval(loadLogs, 10000);
+    });
+  </script>
+</body>
+</html>
