@@ -9,4 +9,5 @@ RUN apk add --no-cache ca-certificates tzdata
 COPY --from=builder /src/iabot /usr/bin/iabot
 COPY run.sh /
 RUN chmod a+x /run.sh
+RUN apk add --no-cache ffmpeg
 CMD [ "/run.sh" ]
