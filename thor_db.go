@@ -19,9 +19,10 @@ import (
 const ThorDBPath = "/config/thor.db"
 
 var (
-	thorDB    *sql.DB
-	thorDBMu  sync.Mutex
-	reThorTag = regexp.MustCompile(`\[\[THOR_LOG:(comida|agua):([0-9]+(?:[.,][0-9]+)?):([a-zA-Z]+):([^\]]*)\]\]`)
+	thorDB       *sql.DB
+	thorDBMu     sync.Mutex
+	reThorTag    = regexp.MustCompile(`\[\[THOR_LOG:(comida|agua):([0-9]+(?:[.,][0-9]+)?):([a-zA-Z]+):([^\]]*)\]\]`)
+	reThorDelTag = regexp.MustCompile(`\[\[THOR_DEL:([0-9]+)\]\]`)
 )
 
 func initThorDB() {
@@ -88,6 +89,29 @@ func saveThorRecord(tipo string, qtd float64, unidade, obs, usuario string) erro
 	return nil
 }
 
+func deleteThorRecord(id int) error {
+	if thorDB == nil {
+		return fmt.Errorf("banco thor.db não inicializado")
+	}
+
+	thorDBMu.Lock()
+	res, err := thorDB.Exec(`DELETE FROM registros_thor WHERE id = ?`, id)
+	thorDBMu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return fmt.Errorf("registro #%d não encontrado", id)
+	}
+
+	addLog("HA", fmt.Sprintf("Thor registro #%d removido do banco SQLite", id))
+	go updateThorSensors()
+	return nil
+}
+
 func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistro string) {
 	if thorDB == nil {
 		return 0, 0, ""
@@ -104,7 +128,7 @@ func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistr
 	return comidaTotal, aguaTotal, ultimoRegistro
 }
 
-// Lista todos os registros individuais de hoje com horário (HH:MM)
+// Lista todos os registros individuais de hoje com ID e horário (HH:MM)
 func getThorTodayDetails() string {
 	if thorDB == nil {
 		return ""
@@ -113,7 +137,7 @@ func getThorTodayDetails() string {
 
 	thorDBMu.Lock()
 	rows, err := thorDB.Query(`
-		SELECT substr(data_hora, 12, 5) AS hora, tipo, quantidade, unidade, COALESCE(observacao, '')
+		SELECT id, substr(data_hora, 12, 5) AS hora, tipo, quantidade, unidade, COALESCE(observacao, '')
 		FROM registros_thor
 		WHERE substr(data_hora, 1, 10) = ?
 		ORDER BY id ASC
@@ -126,17 +150,18 @@ func getThorTodayDetails() string {
 
 	var sb strings.Builder
 	for rows.Next() {
+		var id int
 		var hora, tipo, unidade, obs string
 		var qtd float64
-		if err := rows.Scan(&hora, &tipo, &qtd, &unidade, &obs); err == nil {
+		if err := rows.Scan(&id, &hora, &tipo, &qtd, &unidade, &obs); err == nil {
 			tipoLabel := "comida"
 			if tipo == "agua" {
 				tipoLabel = "água"
 			}
 			if obs != "" {
-				sb.WriteString(fmt.Sprintf("• %s — %.0f%s de %s (%s)\n", hora, qtd, unidade, tipoLabel, obs))
+				sb.WriteString(fmt.Sprintf("• [#%d] %s — %.0f%s de %s (%s)\n", id, hora, qtd, unidade, tipoLabel, obs))
 			} else {
-				sb.WriteString(fmt.Sprintf("• %s — %.0f%s de %s\n", hora, qtd, unidade, tipoLabel))
+				sb.WriteString(fmt.Sprintf("• [#%d] %s — %.0f%s de %s\n", id, hora, qtd, unidade, tipoLabel))
 			}
 		}
 	}
@@ -241,9 +266,27 @@ func formatThorDirectReport() string {
 		for _, r := range dias {
 			sb.WriteString(fmt.Sprintf("• <code>%s</code>: %.0fg comida | %.0fml água\n", r.dia, r.comida, r.agua))
 		}
-		sb.WriteString(fmt.Sprintf("\n📈 <b>Média diária:</b> %.1fg comida/dia | %.1fml água/dia", totalComida/float64(qtdDias), totalAgua/float64(qtdDias)))
+		sb.WriteString(fmt.Sprintf("\n📈 <b>Média diária:</b> %.1fg comida/dia | %.1fml água/dia\n", totalComida/float64(qtdDias), totalAgua/float64(qtdDias)))
 	}
+	sb.WriteString("\n💡 <i>Para apagar um lançamento errado, envie:</i> <code>/thor apagar ID</code>")
 	return sb.String()
+}
+
+// Trata comandos diretos /thor e /thor apagar <id> sem gastar tokens do Gemini
+func handleThorCommand(text string) string {
+	parts := strings.Fields(strings.TrimSpace(text))
+	if len(parts) >= 3 && (strings.EqualFold(parts[1], "apagar") || strings.EqualFold(parts[1], "del") || strings.EqualFold(parts[1], "remover") || strings.EqualFold(parts[1], "excluir")) {
+		idStr := strings.TrimPrefix(parts[2], "#")
+		id, err := strconv.Atoi(idStr)
+		if err != nil || id <= 0 {
+			return "⚠️ Informe um ID numérico válido. Exemplo: <code>/thor apagar 8</code>"
+		}
+		if err := deleteThorRecord(id); err != nil {
+			return fmt.Sprintf("⚠️ Não foi possível remover: %v", err)
+		}
+		return fmt.Sprintf("🗑️ <b>Registro #%d apagado com sucesso!</b>\n\n%s", id, formatThorDirectReport())
+	}
+	return formatThorDirectReport()
 }
 
 func updateThorSensors() {
@@ -293,19 +336,34 @@ func buildThorContext() string {
 	sb.WriteString("\n\nCONTROLE DE ALIMENTAÇÃO DO CACHORRO THOR (FONTE OFICIAL SQLITE):\n")
 	sb.WriteString(fmt.Sprintf("- Hoje (%s) total acumulado até este segundo: %.0fg de comida | %.0fml de água\n", nowLocalString()[:10], comida, agua))
 	if detalhesHoje != "" {
-		sb.WriteString("- Registros individuais de hoje com horários:\n")
+		sb.WriteString("- Registros individuais de hoje com [#ID] e horários:\n")
 		sb.WriteString(detalhesHoje)
 	}
 	sb.WriteString(resumoSemanal)
 	sb.WriteString("- REGRA 1 (NOVO REGISTRO): Sempre que o usuário informar que deu comida, patê, ração ou água para o Thor, confirme APENAS o que acabou de ser dado (NÃO calcule nem cite o novo total acumulado na sua frase, pois o sistema anexará o extrato exato do banco automaticamente) E inclua no final exato da sua mensagem a tag oculta: [[THOR_LOG:tipo:quantidade:unidade:observacao]] onde tipo é 'comida' ou 'agua', quantidade é apenas número, unidade é 'g' ou 'ml'. Exemplo: [[THOR_LOG:comida:20:g:patê]]\n")
-	sb.WriteString("- REGRA 2 (CONSULTA DO DIA OU SEMANA): Se o usuário apenas perguntar como foi o dia de hoje ou a semana (sem registrar nada novo), liste os horários individuais de hoje da lista acima e o total acumulado exato.\n")
+	sb.WriteString("- REGRA 2 (APAGAR / CORRIGIR REGISTRO ERRADO): Se o usuário pedir para apagar, remover ou cancelar um lançamento errado, identifique o número ID correspondente na lista '[#ID]' acima, confirme qual registro será excluído (NÃO invente o novo total) E inclua no final exato da resposta a tag oculta: [[THOR_DEL:ID]] (exemplo: [[THOR_DEL:8]]). Nunca diga que apagou sem emitir [[THOR_DEL:ID]].\n")
+	sb.WriteString("- REGRA 3 (CONSULTA DO DIA OU SEMANA): Se o usuário apenas perguntar como foi o dia de hoje ou a semana (sem registrar nem apagar nada), liste os horários individuais de hoje da lista acima e o total acumulado exato.\n")
 	return sb.String()
 }
 
 func processThorGeminiReply(reply, userName string) string {
-	matches := reThorTag.FindAllStringSubmatch(reply, -1)
-	savedCount := 0
-	for _, m := range matches {
+	changedCount := 0
+
+	// 1. Executa exclusões reais no banco
+	delMatches := reThorDelTag.FindAllStringSubmatch(reply, -1)
+	for _, m := range delMatches {
+		if len(m) == 2 {
+			if id, err := strconv.Atoi(m[1]); err == nil && id > 0 {
+				if delErr := deleteThorRecord(id); delErr == nil {
+					changedCount++
+				}
+			}
+		}
+	}
+
+	// 2. Executa novas inclusões reais no banco
+	logMatches := reThorTag.FindAllStringSubmatch(reply, -1)
+	for _, m := range logMatches {
 		if len(m) == 5 {
 			tipo := m[1]
 			qtdStr := strings.ReplaceAll(m[2], ",", ".")
@@ -314,16 +372,18 @@ func processThorGeminiReply(reply, userName string) string {
 			obs := m[4]
 			if err == nil && qtd > 0 {
 				if saveErr := saveThorRecord(tipo, qtd, unidade, obs, userName); saveErr == nil {
-					savedCount++
+					changedCount++
 				}
 			}
 		}
 	}
 
-	cleaned := strings.TrimSpace(reThorTag.ReplaceAllString(reply, ""))
+	cleaned := reThorTag.ReplaceAllString(reply, "")
+	cleaned = reThorDelTag.ReplaceAllString(cleaned, "")
+	cleaned = strings.TrimSpace(cleaned)
 
-	// Se acabou de gravar no banco, anexa o extrato real atualizado diretamente do SQLite
-	if savedCount > 0 {
+	// Se inseriu ou apagou algo no SQLite, anexa o extrato real recalculado do banco
+	if changedCount > 0 {
 		comidaHoje, aguaHoje, _ := getThorTodayTotals()
 		detalhesHoje := getThorTodayDetails()
 		var sb strings.Builder
@@ -334,6 +394,8 @@ func processThorGeminiReply(reply, userName string) string {
 		sb.WriteString("📋 **Resumo atualizado de hoje:**\n")
 		if detalhesHoje != "" {
 			sb.WriteString(detalhesHoje)
+		} else {
+			sb.WriteString("• Nenhum registro hoje.\n")
 		}
 		sb.WriteString(fmt.Sprintf("**Total real de hoje:** %.0fg de comida | %.0fml de água", comidaHoje, aguaHoje))
 		return sb.String()
