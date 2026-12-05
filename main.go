@@ -1536,8 +1536,8 @@ func handleIncomingMessage(token string, msg *struct {
 		return
 	}
 
-	if text == "/thor" || strings.EqualFold(text, "relatorio thor") || strings.EqualFold(text, "relatório thor") {
-		sendTelegramMessage(token, userChatID, formatThorDirectReport(), nil)
+	if strings.HasPrefix(strings.ToLower(text), "/thor") || strings.EqualFold(text, "relatorio thor") || strings.EqualFold(text, "relatório thor") {
+		sendTelegramMessage(token, userChatID, handleThorCommand(text), nil)
 		return
 	}
 
