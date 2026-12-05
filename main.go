@@ -719,10 +719,13 @@ func generateTTSAudio(text string) ([]byte, error) {
 	cleanText := stripHTMLTags(text)
 	cleanText = strings.ReplaceAll(cleanText, "*", "")
 	cleanText = strings.ReplaceAll(cleanText, "`", "")
+	cleanText = strings.ReplaceAll(cleanText, "#", "")
+	cleanText = strings.ReplaceAll(cleanText, "_", " ")
 	cleanText = strings.TrimSpace(cleanText)
 
-	if len(cleanText) > 450 {
-		cleanText = cleanText[:450]
+	runes := []rune(cleanText)
+	if len(runes) > 450 {
+		cleanText = string(runes[:450])
 	}
 
 	settingsMu.RLock()
@@ -790,8 +793,9 @@ func generateTTSAudio(text string) ([]byte, error) {
 	}
 
 	// 2. Fallback automático (Google TTS) caso o container não tenha ffmpeg ou exceda cota TTS
-	if len(cleanText) > 200 {
-		cleanText = cleanText[:200]
+	fallbackRunes := []rune(cleanText)
+	if len(fallbackRunes) > 200 {
+		cleanText = string(fallbackRunes[:200])
 	}
 	ttsURL := fmt.Sprintf("https://translate.google.com/translate_tts?ie=UTF-8&tl=pt-BR&client=tw-ob&q=%s", url.QueryEscape(cleanText))
 	req, err := http.NewRequest("GET", ttsURL, nil)
@@ -969,7 +973,7 @@ func getModelsToTry(selectedModel, priorityStr string) []string {
 	return models
 }
 
-func callGeminiAI(userChatID, userPrompt string, audioBytes []byte) (string, error) {
+func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (string, error) {
 	settingsMu.RLock()
 	apiKey := settings.GeminiAPIKey
 	selectedModel := settings.GeminiModel
@@ -990,7 +994,7 @@ func callGeminiAI(userChatID, userPrompt string, audioBytes []byte) (string, err
 			},
 		})
 		parts = append(parts, GeminiPart{
-			Text: "Transcreva este áudio do usuário e atenda prestativo ao pedido sobre a casa ou tire a dúvida em português.",
+			Text: fmt.Sprintf("Transcreva este áudio enviado por %s e atenda prestativo ao pedido sobre a casa ou tire a dúvida em português.", userName),
 		})
 	} else {
 		parts = append(parts, GeminiPart{Text: userPrompt})
@@ -1015,6 +1019,10 @@ func callGeminiAI(userChatID, userPrompt string, audioBytes []byte) (string, err
 	}
 	haContext := buildHAContext()
 	fullSystemPrompt := sysPrompt + haContext
+	if strings.TrimSpace(userName) != "" {
+		fullSystemPrompt += fmt.Sprintf("\n\nINTERLOCUTOR ATUAL:\n- Quem está falando com você nesta conversa é: %s (Chat ID: %s). Trate esta pessoa pelo nome dela (%s) e NUNCA a confunda com outro morador da casa.\n", userName, userChatID, userName)
+	}
+
 	reqBody.SystemInstruction = &GeminiContent{
 		Role:  "system",
 		Parts: []GeminiPart{{Text: fullSystemPrompt}},
@@ -1258,7 +1266,6 @@ func handleIncomingMessage(token string, msg *struct {
 	enableAI := settings.EnableAI
 	voiceMode := settings.VoiceResponseMode
 
-	// Auto-claim Admin on first message if none configured
 	if adminChatID == "" {
 		settings.AdminChatID = userChatID
 		adminChatID = userChatID
@@ -1323,6 +1330,9 @@ func handleIncomingMessage(token string, msg *struct {
 
 	user.LastSeen = time.Now()
 	userStatus := user.Status
+	if strings.TrimSpace(user.Name) != "" {
+		userName = strings.TrimSpace(user.Name)
+	}
 	settingsMu.Unlock()
 
 	if userStatus == "blocked" {
@@ -1337,7 +1347,6 @@ func handleIncomingMessage(token string, msg *struct {
 
 	isAdmin := (userStatus == "admin" || userChatID == adminChatID)
 
-	// Admin commands
 	if isAdmin && strings.HasPrefix(text, "/aprovar") {
 		parts := strings.Fields(text)
 		if len(parts) < 2 {
@@ -1422,7 +1431,7 @@ func handleIncomingMessage(token string, msg *struct {
 		return
 	}
 
-if text == "/start" || text == "/ajuda" {
+	if text == "/start" || text == "/ajuda" {
 		reply := fmt.Sprintf("👋 <b>Olá, %s!</b>\n\nEu sou o <b>%s</b>, assistente inteligente da casa.\nVocê pode:\n• Comandar a casa: <i>\"ligar luz da sala\"</i>, <i>\"apagar abajur\"</i>\n• Ver resumo do Thor (7 dias): <code>/thor</code>\n• Ver status da casa: <code>/status</code>\n• Ver túnel P2P e links: <code>/tunel</code>\n• Bater papo por texto ou mensagem de voz!", html.EscapeString(userName), botName)
 		sendTelegramMessage(token, userChatID, reply, nil)
 		return
@@ -1438,6 +1447,9 @@ if text == "/start" || text == "/ajuda" {
 		var turnedOn []string
 		for _, e := range entities {
 			if (strings.HasPrefix(e.EntityID, "light.") || strings.HasPrefix(e.EntityID, "switch.")) && e.State == "on" {
+				if !isEntityAllowed(e.EntityID) {
+					continue
+				}
 				fn := e.EntityID
 				if n, ok := e.Attributes["friendly_name"].(string); ok && n != "" {
 					fn = n
@@ -1472,7 +1484,6 @@ if text == "/start" || text == "/ajuda" {
 		return
 	}
 
-	// Consulta Rápida do Túnel P2P (Peer ID, HTTPS, PSK)
 	textLowerClean := strings.ToLower(strings.TrimSpace(text))
 	isTunnelQuery := text == "/tunel" || text == "/tunnel" || text == "/p2p" ||
 		textLowerClean == "tunel" || textLowerClean == "túnel" || textLowerClean == "tunnel" ||
@@ -1530,7 +1541,6 @@ if text == "/start" || text == "/ajuda" {
 		}
 	}
 
-	// 1. Controle Direto de Dispositivos por Texto
 	if !isVoiceInput {
 		if reply, handled := tryControlDevice(text); handled {
 			sendTelegramMessage(token, userChatID, reply, nil)
@@ -1538,7 +1548,6 @@ if text == "/start" || text == "/ajuda" {
 		}
 	}
 
-	// 2. Processamento com IA Gemini (Texto ou Mensagem de Voz)
 	if enableAI {
 		var audioBytes []byte
 		if isVoiceInput {
@@ -1554,7 +1563,7 @@ if text == "/start" || text == "/ajuda" {
 			addLog("MSG", fmt.Sprintf("[%s]: %s", userName, text))
 		}
 
-		reply, err := callGeminiAI(userChatID, text, audioBytes)
+		reply, err := callGeminiAI(userChatID, userName, text, audioBytes)
 		reply = processThorGeminiReply(reply, userName)
 		if err != nil {
 			addLog("WARN", fmt.Sprintf("Erro IA Gemini: %v", err))
@@ -1562,14 +1571,12 @@ if text == "/start" || text == "/ajuda" {
 			return
 		}
 
-		// Se o Gemini transcreveu e identificou controle de dispositivo:
 		if actionReply, handled := tryControlDevice(reply); handled {
 			reply = actionReply
 		}
 
 		addLog("IA", fmt.Sprintf("Resposta para [%s]: %s", userName, reply))
 
-		// Determina se deve responder por Áudio
 		shouldReplyVoice := (voiceMode == "always") || (voiceMode == "auto" && isVoiceInput)
 
 		if shouldReplyVoice {
@@ -1583,7 +1590,6 @@ if text == "/start" || text == "/ajuda" {
 			}
 		}
 
-		// Envio por Texto padrão com formatação limpa
 		formattedReply := formatTelegramHTML(reply)
 		_ = sendTelegramMessage(token, userChatID, formattedReply, nil)
 	} else {
