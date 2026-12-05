@@ -104,6 +104,46 @@ func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistr
 	return comidaTotal, aguaTotal, ultimoRegistro
 }
 
+// Lista todos os registros individuais de hoje com horário (HH:MM)
+func getThorTodayDetails() string {
+	if thorDB == nil {
+		return ""
+	}
+	hoje := nowLocalString()[:10]
+
+	thorDBMu.Lock()
+	rows, err := thorDB.Query(`
+		SELECT substr(data_hora, 12, 5) AS hora, tipo, quantidade, unidade, COALESCE(observacao, '')
+		FROM registros_thor
+		WHERE substr(data_hora, 1, 10) = ?
+		ORDER BY id ASC
+	`, hoje)
+	if err != nil {
+		thorDBMu.Unlock()
+		return ""
+	}
+	defer rows.Close()
+
+	var sb strings.Builder
+	for rows.Next() {
+		var hora, tipo, unidade, obs string
+		var qtd float64
+		if err := rows.Scan(&hora, &tipo, &qtd, &unidade, &obs); err == nil {
+			tipoLabel := "comida"
+			if tipo == "agua" {
+				tipoLabel = "água"
+			}
+			if obs != "" {
+				sb.WriteString(fmt.Sprintf("• %s — %.0f%s de %s (%s)\n", hora, qtd, unidade, tipoLabel, obs))
+			} else {
+				sb.WriteString(fmt.Sprintf("• %s — %.0f%s de %s\n", hora, qtd, unidade, tipoLabel))
+			}
+		}
+	}
+	thorDBMu.Unlock()
+	return sb.String()
+}
+
 type thorDiaResumo struct {
 	dia    string
 	comida float64
@@ -181,15 +221,19 @@ func getThorWeeklySummary() string {
 
 // Relatório direto em HTML para o comando /thor (sem depender da IA)
 func formatThorDirectReport() string {
-	comidaHoje, aguaHoje, ultimo := getThorTodayTotals()
+	comidaHoje, aguaHoje, _ := getThorTodayTotals()
+	detalhesHoje := getThorTodayDetails()
 	dias, totalComida, totalAgua := queryThorLast7Days()
 
 	var sb strings.Builder
 	sb.WriteString("🐶 <b>Relatório do Thor (Banco SQLite)</b>\n\n")
-	sb.WriteString(fmt.Sprintf("📅 <b>Hoje (%s):</b>\n• Comida: <b>%.0fg</b>\n• Água: <b>%.0fml</b>\n", nowLocalString()[:10], comidaHoje, aguaHoje))
-	if ultimo != "" {
-		sb.WriteString(fmt.Sprintf("• Último: <i>%s</i>\n", ultimo))
+	sb.WriteString(fmt.Sprintf("📅 <b>Hoje (%s):</b>\n", nowLocalString()[:10]))
+	if detalhesHoje != "" {
+		sb.WriteString(detalhesHoje)
+	} else {
+		sb.WriteString("• Nenhum registro hoje ainda.\n")
 	}
+	sb.WriteString(fmt.Sprintf("➡️ <b>Total de hoje:</b> %.0fg comida | %.0fml água\n", comidaHoje, aguaHoje))
 
 	qtdDias := len(dias)
 	if qtdDias > 0 {
@@ -241,23 +285,26 @@ func buildThorContext() string {
 	if thorDB == nil {
 		return ""
 	}
-	comida, agua, ultimo := getThorTodayTotals()
+	comida, agua, _ := getThorTodayTotals()
+	detalhesHoje := getThorTodayDetails()
 	resumoSemanal := getThorWeeklySummary()
 
 	var sb strings.Builder
-	sb.WriteString("\n\nCONTROLE DE ALIMENTAÇÃO DO CACHORRO THOR (FONTE OFICIAL):\n")
-	sb.WriteString(fmt.Sprintf("- Hoje (%s): %.0fg de comida | %.0fml de água\n", nowLocalString()[:10], comida, agua))
-	if ultimo != "" {
-		sb.WriteString(fmt.Sprintf("- Último registro: %s\n", ultimo))
+	sb.WriteString("\n\nCONTROLE DE ALIMENTAÇÃO DO CACHORRO THOR (FONTE OFICIAL SQLITE):\n")
+	sb.WriteString(fmt.Sprintf("- Hoje (%s) total acumulado até este segundo: %.0fg de comida | %.0fml de água\n", nowLocalString()[:10], comida, agua))
+	if detalhesHoje != "" {
+		sb.WriteString("- Registros individuais de hoje com horários:\n")
+		sb.WriteString(detalhesHoje)
 	}
 	sb.WriteString(resumoSemanal)
-	sb.WriteString("- INSTRUÇÃO OBRIGATÓRIA DE CONSULTA: Se o usuário perguntar sobre histórico, dias anteriores ou médias semanais do Thor, IGNORE mensagens antigas do chat e responda listando CADA DIA individualmente a partir da lista 'Valores individuais por dia' acima, seguido da média diária.\n")
-	sb.WriteString("- REGRA DE REGISTRO: Sempre que o usuário informar que deu comida, patê, ração ou água para o Thor, confirme amigavelmente na resposta E inclua no final exato da sua mensagem a tag oculta: [[THOR_LOG:tipo:quantidade:unidade:observacao]] onde tipo é 'comida' ou 'agua', quantidade é apenas número, unidade é 'g' ou 'ml'. Exemplo: [[THOR_LOG:comida:20:g:patê]]\n")
+	sb.WriteString("- REGRA 1 (NOVO REGISTRO): Sempre que o usuário informar que deu comida, patê, ração ou água para o Thor, confirme APENAS o que acabou de ser dado (NÃO calcule nem cite o novo total acumulado na sua frase, pois o sistema anexará o extrato exato do banco automaticamente) E inclua no final exato da sua mensagem a tag oculta: [[THOR_LOG:tipo:quantidade:unidade:observacao]] onde tipo é 'comida' ou 'agua', quantidade é apenas número, unidade é 'g' ou 'ml'. Exemplo: [[THOR_LOG:comida:20:g:patê]]\n")
+	sb.WriteString("- REGRA 2 (CONSULTA DO DIA OU SEMANA): Se o usuário apenas perguntar como foi o dia de hoje ou a semana (sem registrar nada novo), liste os horários individuais de hoje da lista acima e o total acumulado exato.\n")
 	return sb.String()
 }
 
 func processThorGeminiReply(reply, userName string) string {
 	matches := reThorTag.FindAllStringSubmatch(reply, -1)
+	savedCount := 0
 	for _, m := range matches {
 		if len(m) == 5 {
 			tipo := m[1]
@@ -266,10 +313,31 @@ func processThorGeminiReply(reply, userName string) string {
 			unidade := m[3]
 			obs := m[4]
 			if err == nil && qtd > 0 {
-				_ = saveThorRecord(tipo, qtd, unidade, obs, userName)
+				if saveErr := saveThorRecord(tipo, qtd, unidade, obs, userName); saveErr == nil {
+					savedCount++
+				}
 			}
 		}
 	}
-	cleaned := reThorTag.ReplaceAllString(reply, "")
-	return strings.TrimSpace(cleaned)
+
+	cleaned := strings.TrimSpace(reThorTag.ReplaceAllString(reply, ""))
+
+	// Se acabou de gravar no banco, anexa o extrato real atualizado diretamente do SQLite
+	if savedCount > 0 {
+		comidaHoje, aguaHoje, _ := getThorTodayTotals()
+		detalhesHoje := getThorTodayDetails()
+		var sb strings.Builder
+		if cleaned != "" {
+			sb.WriteString(cleaned)
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString("📋 **Resumo atualizado de hoje:**\n")
+		if detalhesHoje != "" {
+			sb.WriteString(detalhesHoje)
+		}
+		sb.WriteString(fmt.Sprintf("**Total real de hoje:** %.0fg de comida | %.0fml de água", comidaHoje, aguaHoje))
+		return sb.String()
+	}
+
+	return cleaned
 }
