@@ -19,12 +19,11 @@ import (
 const ThorDBPath = "/config/thor.db"
 
 var (
-	thorDB   *sql.DB
-	thorDBMu sync.Mutex
+	thorDB    *sql.DB
+	thorDBMu  sync.Mutex
 	reThorTag = regexp.MustCompile(`\[\[THOR_LOG:(comida|agua):([0-9]+(?:[.,][0-9]+)?):([a-zA-Z]+):([^\]]*)\]\]`)
 )
 
-// Inicializa o banco SQLite em /config/thor.db
 func initThorDB() {
 	thorDBMu.Lock()
 	defer thorDBMu.Unlock()
@@ -56,15 +55,18 @@ func initThorDB() {
 	go updateThorSensors()
 }
 
-func nowLocalString() string {
+func nowLocalTime() time.Time {
 	now := time.Now()
 	if now.Location().String() == "UTC" {
 		now = now.In(time.FixedZone("BRT", -3*3600))
 	}
-	return now.Format("2006-01-02 15:04:05")
+	return now
 }
 
-// Grava o registro no SQLite e atualiza os sensores do HA
+func nowLocalString() string {
+	return nowLocalTime().Format("2006-01-02 15:04:05")
+}
+
 func saveThorRecord(tipo string, qtd float64, unidade, obs, usuario string) error {
 	if thorDB == nil {
 		return fmt.Errorf("banco thor.db não inicializado")
@@ -86,12 +88,11 @@ func saveThorRecord(tipo string, qtd float64, unidade, obs, usuario string) erro
 	return nil
 }
 
-// Calcula os totais do dia atual
 func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistro string) {
 	if thorDB == nil {
 		return 0, 0, ""
 	}
-	hoje := nowLocalString()[:10] // YYYY-MM-DD
+	hoje := nowLocalString()[:10]
 
 	thorDBMu.Lock()
 	defer thorDBMu.Unlock()
@@ -103,7 +104,72 @@ func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistr
 	return comidaTotal, aguaTotal, ultimoRegistro
 }
 
-// Envia os totais para sensor.thor_comida_hoje e sensor.thor_agua_hoje no Home Assistant
+// Consulta o histórico dos últimos 7 dias agrupado por dia no SQLite
+func getThorWeeklySummary() string {
+	if thorDB == nil {
+		return ""
+	}
+
+	dataCorte := nowLocalTime().AddDate(0, 0, -6).Format("2006-01-02")
+
+	thorDBMu.Lock()
+	rows, err := thorDB.Query(`
+		SELECT substr(data_hora, 1, 10) AS dia, tipo, COALESCE(SUM(quantidade), 0)
+		FROM registros_thor
+		WHERE substr(data_hora, 1, 10) >= ?
+		GROUP BY dia, tipo
+		ORDER BY dia ASC
+	`, dataCorte)
+	if err != nil {
+		thorDBMu.Unlock()
+		return ""
+	}
+	defer rows.Close()
+
+	type diaResumo struct {
+		comida float64
+		agua   float64
+	}
+	porDia := make(map[string]*diaResumo)
+	var diasOrdenados []string
+	var totalComida7d, totalAgua7d float64
+
+	for rows.Next() {
+		var dia, tipo string
+		var soma float64
+		if err := rows.Scan(&dia, &tipo, &soma); err == nil {
+			if _, ok := porDia[dia]; !ok {
+				porDia[dia] = &diaResumo{}
+				diasOrdenados = append(diasOrdenados, dia)
+			}
+			if tipo == "comida" {
+				porDia[dia].comida += soma
+				totalComida7d += soma
+			} else if tipo == "agua" {
+				porDia[dia].agua += soma
+				totalAgua7d += soma
+			}
+		}
+	}
+	thorDBMu.Unlock()
+
+	qtdDias := len(diasOrdenados)
+	if qtdDias == 0 {
+		return "- Histórico últimos 7 dias: Nenhum registro encontrado ainda.\n"
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("- Resumo últimos 7 dias (%d dia(s) com registro):\n", qtdDias))
+	sb.WriteString(fmt.Sprintf("  * Total acumulado: %.0fg de comida | %.0fml de água\n", totalComida7d, totalAgua7d))
+	sb.WriteString(fmt.Sprintf("  * Média por dia registrado (%d dias): %.1fg/dia de comida | %.1fml/dia de água\n", qtdDias, totalComida7d/float64(qtdDias), totalAgua7d/float64(qtdDias)))
+	sb.WriteString("  * Detalhamento diário:\n")
+	for _, d := range diasOrdenados {
+		r := porDia[d]
+		sb.WriteString(fmt.Sprintf("    - %s: %.0fg comida, %.0fml água\n", d, r.comida, r.agua))
+	}
+	return sb.String()
+}
+
 func updateThorSensors() {
 	token := os.Getenv("SUPERVISOR_TOKEN")
 	if token == "" || thorDB == nil {
@@ -139,24 +205,24 @@ func updateThorSensors() {
 	postState("sensor.thor_agua_hoje", agua, "ml", "Thor Água Hoje", "mdi:water")
 }
 
-// Injeta os dados do Thor no prompt do Gemini (permite perguntar históricos pelo Telegram)
 func buildThorContext() string {
 	if thorDB == nil {
 		return ""
 	}
 	comida, agua, ultimo := getThorTodayTotals()
+	resumoSemanal := getThorWeeklySummary()
 
 	var sb strings.Builder
 	sb.WriteString("\n\nCONTROLE DE ALIMENTAÇÃO DO CACHORRO THOR:\n")
-	sb.WriteString(fmt.Sprintf("- Hoje o Thor já comeu: %.0fg | Bebeu: %.0fml\n", comida, agua))
+	sb.WriteString(fmt.Sprintf("- Hoje (%s) o Thor já comeu: %.0fg | Bebeu: %.0fml\n", nowLocalString()[:10], comida, agua))
 	if ultimo != "" {
 		sb.WriteString(fmt.Sprintf("- Último registro: %s\n", ultimo))
 	}
+	sb.WriteString(resumoSemanal)
 	sb.WriteString("- REGRA DE REGISTRO: Sempre que o usuário informar que deu comida, patê, ração ou água para o Thor, confirme amigavelmente na resposta E inclua no final exato da sua mensagem a tag oculta: [[THOR_LOG:tipo:quantidade:unidade:observacao]] onde tipo é 'comida' ou 'agua', quantidade é apenas número, unidade é 'g' ou 'ml'. Exemplo: [[THOR_LOG:comida:20:g:patê]]\n")
 	return sb.String()
 }
 
-// Intercepta a tag [[THOR_LOG:...]] devolvida pelo Gemini, salva no .db e limpa o texto
 func processThorGeminiReply(reply, userName string) string {
 	matches := reThorTag.FindAllStringSubmatch(reply, -1)
 	for _, m := range matches {
