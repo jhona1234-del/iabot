@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -23,15 +24,17 @@ import (
 	"time"
 )
 
+//go:embed dashboard.html
+var dashboardHTML string
+
 const (
-	AppVersion       = "1.5.2"
+	AppVersion       = "1.6.0"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
 	LegacyFilePath   = "/data/settings.json"
 )
 
-// Telegram User Struct
 type TelegramUser struct {
 	ChatID    string    `json:"chat_id"`
 	Name      string    `json:"name"`
@@ -58,6 +61,7 @@ type IABoTSettings struct {
 	ModelsPriority    string                   `json:"models_priority"`
 	LastModelUsed     string                   `json:"last_model_used"`
 	VoiceResponseMode string                   `json:"voice_response_mode"` // "auto", "always", "never"
+	VoiceName         string                   `json:"voice_name"`          // "Aoede", "Kore", "Zephyr", "Leda", "Puck", "Charon", "Fenrir", "Orus"
 	SystemPrompt      string                   `json:"system_prompt"`
 	TelegramUsers     map[string]*TelegramUser `json:"telegram_users"`
 	UseEntityFilter   bool                     `json:"use_entity_filter"`
@@ -81,7 +85,26 @@ var (
 	defaultModelsPriority = []string{
 		"gemini-3.5-flash-lite",
 		"gemini-3.1-flash-lite",
-		"gemini-3.6-flash",
+		"gemma-4-31b-it",
+		"gemini-3.8-flash",
+	}
+
+	ttsModelsPriority = []string{
+		"gemini-3.8-flash-lite-tts",
+		"gemini-3.8-flash-tts",
+		"gemini-3.1-flash-tts-preview",
+		"gemini-2.5-flash-preview-tts",
+	}
+
+	validVoiceNames = map[string]string{
+		"aoede":  "Aoede",
+		"kore":   "Kore",
+		"zephyr": "Zephyr",
+		"leda":   "Leda",
+		"puck":   "Puck",
+		"charon": "Charon",
+		"fenrir": "Fenrir",
+		"orus":   "Orus",
 	}
 )
 
@@ -108,9 +131,10 @@ func loadSettings() {
 		BotName:           "Herbie",
 		EnableAI:          true,
 		GeminiModel:       "gemini-3.5-flash-lite",
-		ModelsPriority:    "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-3.6-flash",
+		ModelsPriority:    "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash",
 		VoiceResponseMode: "auto",
-		SystemPrompt:      "Você é o Herbie, assistente inteligente e espontâneo da casa integrado ao Home Assistant. Fale português do Brasil de forma leve, natural, direta e prestativa, como um parceiro de tecnologia da casa.",
+		VoiceName:         "Aoede",
+		SystemPrompt:      "Você é o Herbie, assistente inteligente e espontâneo da casa do Jhonatan e da Claudia integrado ao Home Assistant. Fale português do Brasil de forma leve, natural, direta e prestativa.",
 		TelegramUsers:     make(map[string]*TelegramUser),
 	}
 
@@ -145,13 +169,14 @@ func loadSettings() {
 	if settings.VoiceResponseMode == "" {
 		settings.VoiceResponseMode = "auto"
 	}
-
-	// Migração obrigatória: garantir que o modelo padrão seja 3.5-flash-lite
-	if strings.Contains(settings.GeminiModel, "1.5") || strings.Contains(settings.GeminiModel, "2.5") || settings.GeminiModel == "" {
+	if settings.VoiceName == "" {
+		settings.VoiceName = "Aoede"
+	}
+	if settings.GeminiModel == "" {
 		settings.GeminiModel = "gemini-3.5-flash-lite"
 	}
-	if strings.Contains(settings.ModelsPriority, "1.5") || strings.Contains(settings.ModelsPriority, "2.5") || settings.ModelsPriority == "" {
-		settings.ModelsPriority = "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-3.6-flash"
+	if settings.ModelsPriority == "" {
+		settings.ModelsPriority = "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash"
 	}
 }
 
@@ -220,7 +245,6 @@ func callHAEntityService(domain, service, entityID string) error {
 	return nil
 }
 
-
 type TunnelInfo struct {
 	Status        string `json:"status"`
 	PeerID        string `json:"peer_id"`
@@ -230,7 +254,6 @@ type TunnelInfo struct {
 }
 
 func getTunnelLiveStatus() *TunnelInfo {
-	// 1. Tenta ler direto da API local na porta 8098 (host_network ultra-rápido)
 	resp, err := httpClient.Get("http://127.0.0.1:8098/api/status")
 	if err == nil {
 		defer resp.Body.Close()
@@ -240,7 +263,6 @@ func getTunnelLiveStatus() *TunnelInfo {
 		}
 	}
 
-	// 2. Fallback via entidades do Supervisor
 	entities := getHAEntities()
 	var info *TunnelInfo
 	for _, e := range entities {
@@ -311,7 +333,6 @@ func buildHAContext() string {
 	var sb strings.Builder
 	sb.WriteString("\n\nESTADO ATUAL DA CASA EM TEMPO REAL:\n")
 
-	// Túnel P2P
 	tInfo := getTunnelLiveStatus()
 	if tInfo != nil && tInfo.Status != "" {
 		sb.WriteString(fmt.Sprintf("- Túnel HA P2P: %s\n", tInfo.Status))
@@ -330,7 +351,6 @@ func buildHAContext() string {
 		sb.WriteString("- Túnel HA P2P: Offline ou não detectado.\n")
 	}
 
-	// Dispositivos ligados (apenas entidades permitidas)
 	entities := getHAEntities()
 	var turnedOn []string
 	for _, e := range entities {
@@ -468,6 +488,7 @@ func updateSupervisorSensor() {
 	}
 	botName := settings.BotName
 	model := settings.GeminiModel
+	voiceName := settings.VoiceName
 	sent := settings.MessagesSent
 	recv := settings.MessagesReceived
 	aiEnabled := settings.EnableAI
@@ -484,6 +505,7 @@ func updateSupervisorSensor() {
 			"messages_sent":     sent,
 			"messages_received": recv,
 			"ai_model":          model,
+			"voice_name":        voiceName,
 			"ai_enabled":        aiEnabled,
 			"version":           AppVersion,
 		},
@@ -514,7 +536,6 @@ type InlineKeyboardButton struct {
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
 }
-
 
 var (
 	reCodeBlock        = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_-]+)?\\n?(.*?)```")
@@ -554,11 +575,10 @@ func fetchBotInfo(token string) {
 		}
 	}
 
-	// Registra o menu nativo de comandos (/) no Telegram
 	commandsPayload, _ := json.Marshal(map[string]interface{}{
 		"commands": []map[string]string{
-			{"command": "voz", "description": "Alterar resposta entre áudio, texto ou automático"},
-			{"command": "thor", "description": "Resumo diário e semanal de comida e água do Thor"},
+			{"command": "voz", "description": "Escolher voz (Aoede, Puck, etc.) e modo áudio/texto"},
+			{"command": "thor", "description": "Resumo diário/semanal do Thor ou /thor apagar ID"},
 			{"command": "status", "description": "Ver luzes ligadas e status do sistema"},
 			{"command": "tunel", "description": "Ver link HTTPS e Peer ID do túnel P2P"},
 			{"command": "usuarios", "description": "Gerenciar usuários autorizados (Admin)"},
@@ -597,7 +617,6 @@ func formatTelegramHTML(text string) string {
 		return m
 	})
 
-	// Detecta Peer ID do libp2p (12D3Koo...) e envelopa em <code> para cópia direta com um toque
 	text = rePeerID.ReplaceAllStringFunc(text, func(m string) string {
 		inlineCodes = append(inlineCodes, "<code>"+html.EscapeString(m)+"</code>")
 		return fmt.Sprintf("XCIABOTIC%dX", len(inlineCodes)-1)
@@ -679,7 +698,6 @@ func sendTelegramMessage(token, chatID, text string, markup *InlineKeyboardMarku
 
 	if resp.StatusCode != http.StatusOK {
 		respBytes, _ := io.ReadAll(resp.Body)
-		// Fallback sem parse_mode em caso de erro no HTML
 		fallbackBody := map[string]interface{}{
 			"chat_id": chatID,
 			"text":    stripHTMLTags(text),
@@ -746,9 +764,14 @@ func generateTTSAudio(text string) ([]byte, error) {
 
 	settingsMu.RLock()
 	apiKey := settings.GeminiAPIKey
+	voiceName := settings.VoiceName
 	settingsMu.RUnlock()
 
-	// 1. Tenta primeiro a voz natural nativa do Gemini (gemini-2.5-flash-preview-tts)
+	if voiceName == "" {
+		voiceName = "Aoede"
+	}
+
+	// 1. Tenta em cascata os 4 modelos TTS do Gemini (totalizando 40 áudios/dia na conta gratuita)
 	if apiKey != "" {
 		ttsReqBody := map[string]interface{}{
 			"contents": []map[string]interface{}{
@@ -763,7 +786,7 @@ func generateTTSAudio(text string) ([]byte, error) {
 				"speechConfig": map[string]interface{}{
 					"voiceConfig": map[string]interface{}{
 						"prebuiltVoiceConfig": map[string]interface{}{
-							"voiceName": "Aoede",
+							"voiceName": voiceName,
 						},
 					},
 				},
@@ -771,9 +794,13 @@ func generateTTSAudio(text string) ([]byte, error) {
 		}
 
 		payload, _ := json.Marshal(ttsReqBody)
-		geminiTTSURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=%s", apiKey)
-		resp, err := httpClient.Post(geminiTTSURL, "application/json", bytes.NewBuffer(payload))
-		if err == nil {
+		for _, ttsModel := range ttsModelsPriority {
+			geminiTTSURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", ttsModel, apiKey)
+			resp, err := httpClient.Post(geminiTTSURL, "application/json", bytes.NewBuffer(payload))
+			if err != nil {
+				continue
+			}
+
 			var gResp struct {
 				Candidates []struct {
 					Content struct {
@@ -785,30 +812,38 @@ func generateTTSAudio(text string) ([]byte, error) {
 						} `json:"parts"`
 					} `json:"content"`
 				} `json:"candidates"`
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
 			}
-			if decErr := json.NewDecoder(resp.Body).Decode(&gResp); decErr == nil && len(gResp.Candidates) > 0 {
-				for _, p := range gResp.Candidates[0].Content.Parts {
-					if p.InlineData != nil && p.InlineData.Data != "" {
-						if pcmBytes, b64Err := base64.StdEncoding.DecodeString(p.InlineData.Data); b64Err == nil && len(pcmBytes) > 0 {
-							wavBytes := pcmToWav(pcmBytes, 24000, 1, 16)
-							cmd := exec.Command("ffmpeg", "-y", "-f", "wav", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1")
-							cmd.Stdin = bytes.NewReader(wavBytes)
-							var oggOut bytes.Buffer
-							cmd.Stdout = &oggOut
-							if ffErr := cmd.Run(); ffErr == nil && oggOut.Len() > 0 {
-								_ = resp.Body.Close()
-								return oggOut.Bytes(), nil
-							}
-							addLog("WARN", "ffmpeg não disponível no container; usando fallback de voz.")
+			decErr := json.NewDecoder(resp.Body).Decode(&gResp)
+			_ = resp.Body.Close()
+
+			if decErr != nil || gResp.Error != nil || len(gResp.Candidates) == 0 {
+				continue
+			}
+
+			for _, p := range gResp.Candidates[0].Content.Parts {
+				if p.InlineData != nil && p.InlineData.Data != "" {
+					if pcmBytes, b64Err := base64.StdEncoding.DecodeString(p.InlineData.Data); b64Err == nil && len(pcmBytes) > 0 {
+						wavBytes := pcmToWav(pcmBytes, 24000, 1, 16)
+						cmd := exec.Command("ffmpeg", "-y", "-f", "wav", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1")
+						cmd.Stdin = bytes.NewReader(wavBytes)
+						var oggOut bytes.Buffer
+						cmd.Stdout = &oggOut
+						if ffErr := cmd.Run(); ffErr == nil && oggOut.Len() > 0 {
+							addLog("VOICE", fmt.Sprintf("Áudio gerado via [%s] (voz: %s)", ttsModel, voiceName))
+							return oggOut.Bytes(), nil
 						}
+						addLog("WARN", "ffmpeg não disponível no container; usando fallback de voz.")
+						break
 					}
 				}
 			}
-			_ = resp.Body.Close()
 		}
 	}
 
-	// 2. Fallback automático (Google TTS) caso o container não tenha ffmpeg ou exceda cota TTS
+	// 2. Fallback automático caso exceda a cota diária dos 4 modelos TTS
 	fallbackRunes := []rune(cleanText)
 	if len(fallbackRunes) > 200 {
 		cleanText = string(fallbackRunes[:200])
@@ -969,7 +1004,7 @@ func getModelsToTry(selectedModel, priorityStr string) []string {
 	if priorityStr != "" {
 		for _, m := range strings.Split(priorityStr, ",") {
 			m = strings.TrimSpace(m)
-			if m != "" && !strings.Contains(m, "1.5") && !strings.Contains(m, "2.5") {
+			if m != "" {
 				models = append(models, m)
 			}
 		}
@@ -1030,23 +1065,39 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (s
 
 	modelsToTry := getModelsToTry(selectedModel, priorityStr)
 
-	reqBody := GeminiRequest{
-		Contents: history,
-	}
 	haContext := buildHAContext()
 	fullSystemPrompt := sysPrompt + haContext
 	if strings.TrimSpace(userName) != "" {
 		fullSystemPrompt += fmt.Sprintf("\n\nINTERLOCUTOR ATUAL:\n- Quem está falando com você nesta conversa é: %s (Chat ID: %s). Trate esta pessoa pelo nome dela (%s) e NUNCA a confunda com outro morador da casa.\n", userName, userChatID, userName)
 	}
 
-	reqBody.SystemInstruction = &GeminiContent{
-		Role:  "system",
-		Parts: []GeminiPart{{Text: fullSystemPrompt}},
-	}
-	payload, _ := json.Marshal(reqBody)
-
 	var lastErr error
 	for _, modelName := range modelsToTry {
+		var reqBody GeminiRequest
+
+		// Modelos Gemma não aceitam o campo systemInstruction separado na API; injetamos no início do contexto
+		if strings.HasPrefix(strings.ToLower(modelName), "gemma") {
+			gemmaContents := make([]GeminiContent, len(history))
+			copy(gemmaContents, history)
+			if len(gemmaContents) > 0 {
+				firstParts := append([]GeminiPart{{Text: "INSTRUÇÕES DO SISTEMA:\n" + fullSystemPrompt + "\n\nMENSAGEM DO USUÁRIO:\n"}}, gemmaContents[0].Parts...)
+				gemmaContents[0] = GeminiContent{
+					Role:  gemmaContents[0].Role,
+					Parts: firstParts,
+				}
+			}
+			reqBody = GeminiRequest{Contents: gemmaContents}
+		} else {
+			reqBody = GeminiRequest{
+				Contents: history,
+				SystemInstruction: &GeminiContent{
+					Role:  "system",
+					Parts: []GeminiPart{{Text: fullSystemPrompt}},
+				},
+			}
+		}
+
+		payload, _ := json.Marshal(reqBody)
 		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", modelName, apiKey)
 		resp, err := httpClient.Post(url, "application/json", bytes.NewBuffer(payload))
 		if err != nil {
@@ -1240,6 +1291,30 @@ func handleCallbackQuery(token string, cb *struct {
 		return
 	}
 
+	if strings.HasPrefix(cb.Data, "voice_name:") {
+		if !isAuthorized {
+			answerCallbackQuery(token, cb.ID, "Acesso não autorizado.")
+			return
+		}
+		rawName := strings.ToLower(strings.TrimPrefix(cb.Data, "voice_name:"))
+		properName, ok := validVoiceNames[rawName]
+		if !ok {
+			answerCallbackQuery(token, cb.ID, "Voz inválida.")
+			return
+		}
+
+		settingsMu.Lock()
+		settings.VoiceName = properName
+		settingsMu.Unlock()
+		_ = saveSettings()
+		updateSupervisorSensor()
+
+		addLog("INFO", fmt.Sprintf("Voz do Gemini alterada para [%s] via Telegram (%s)", properName, callerID))
+		answerCallbackQuery(token, cb.ID, "Voz alterada para "+properName+"!")
+		_ = sendTelegramMessage(token, callerID, fmt.Sprintf("🗣️ <b>Voz do assistente alterada para:</b> <b>%s</b>", properName), nil)
+		return
+	}
+
 	if callerID != adminID {
 		answerCallbackQuery(token, cb.ID, "Apenas o Administrador pode executar esta ação.")
 		return
@@ -1313,6 +1388,7 @@ func handleIncomingMessage(token string, msg *struct {
 	botName := settings.BotName
 	enableAI := settings.EnableAI
 	voiceMode := settings.VoiceResponseMode
+	currentVoice := settings.VoiceName
 
 	if adminChatID == "" {
 		settings.AdminChatID = userChatID
@@ -1328,7 +1404,7 @@ func handleIncomingMessage(token string, msg *struct {
 		settingsMu.Unlock()
 		_ = saveSettings()
 		addLog("INFO", fmt.Sprintf("Novo Administrador configurado: %s (%s)", userName, userChatID))
-		welcomeAdmin := fmt.Sprintf("👑 <b>Bem-vindo, Administrador!</b>\n\nVocê é o administrador principal do <b>%s</b>.\n\nComandos disponíveis:\n• <code>/voz</code> - Alternar resposta entre áudio e texto\n• <code>/thor</code> - Resumo de comida e água do Thor\n• <code>/status</code> - Ver status e luzes ligadas\n• <code>/usuarios</code> - Listar usuários autorizados", botName)
+		welcomeAdmin := fmt.Sprintf("👑 <b>Bem-vindo, Administrador!</b>\n\nVocê é o administrador principal do <b>%s</b>.\n\nComandos disponíveis:\n• <code>/voz</code> - Escolher voz e modo áudio/texto\n• <code>/thor</code> - Resumo de comida e água do Thor\n• <code>/status</code> - Ver status e luzes ligadas\n• <code>/usuarios</code> - Listar usuários autorizados", botName)
 		sendTelegramMessage(token, userChatID, welcomeAdmin, nil)
 		updateSupervisorSensor()
 		return
@@ -1480,15 +1556,29 @@ func handleIncomingMessage(token string, msg *struct {
 	}
 
 	if text == "/start" || text == "/ajuda" {
-		reply := fmt.Sprintf("👋 <b>Olá, %s!</b>\n\nEu sou o <b>%s</b>, assistente inteligente da casa.\nVocê pode:\n• Escolher áudio ou texto: <code>/voz</code> (ou <code>/audio</code> / <code>/texto</code>)\n• Comandar a casa: <i>\"ligar luz da sala\"</i>, <i>\"apagar abajur\"</i>\n• Ver resumo do Thor (7 dias): <code>/thor</code>\n• Ver status da casa: <code>/status</code>\n• Ver túnel P2P e links: <code>/tunel</code>", html.EscapeString(userName), botName)
+		reply := fmt.Sprintf("👋 <b>Olá, %s!</b>\n\nEu sou o <b>%s</b>, assistente inteligente da casa.\nVocê pode:\n• Escolher voz ou modo áudio/texto: <code>/voz</code> (ou <code>/audio</code> / <code>/texto</code>)\n• Comandar a casa: <i>\"ligar luz da sala\"</i>, <i>\"apagar abajur\"</i>\n• Ver resumo do Thor (7 dias): <code>/thor</code>\n• Ver status da casa: <code>/status</code>\n• Ver túnel P2P e links: <code>/tunel</code>", html.EscapeString(userName), botName)
 		sendTelegramMessage(token, userChatID, reply, nil)
 		return
 	}
 
-	// Controle do modo de resposta por Voz / Texto diretamente no Telegram
+	// Controle de Modo de Voz e Seleção de Voz diretamente no Telegram
 	cmdLower := strings.ToLower(strings.TrimSpace(text))
 	if cmdLower == "/voz" || cmdLower == "/audio" || cmdLower == "/áudio" || cmdLower == "/texto" ||
 		strings.HasPrefix(cmdLower, "/voz ") {
+
+		if strings.HasPrefix(cmdLower, "/voz ") {
+			arg := strings.TrimSpace(strings.TrimPrefix(cmdLower, "/voz "))
+			if properName, ok := validVoiceNames[arg]; ok {
+				settingsMu.Lock()
+				settings.VoiceName = properName
+				settingsMu.Unlock()
+				_ = saveSettings()
+				updateSupervisorSensor()
+				addLog("INFO", fmt.Sprintf("Voz alterada para [%s] por %s", properName, userName))
+				sendTelegramMessage(token, userChatID, fmt.Sprintf("🗣️ <b>Voz alterada para:</b> <b>%s</b>", properName), nil)
+				return
+			}
+		}
 
 		newMode := ""
 		newLabel := ""
@@ -1529,9 +1619,19 @@ func handleIncomingMessage(token string, msg *struct {
 					{Text: "🔊 Sempre Áudio", CallbackData: "voice_mode:always"},
 					{Text: "💬 Sempre Texto", CallbackData: "voice_mode:never"},
 				},
+				{
+					{Text: "👩 Aoede", CallbackData: "voice_name:aoede"},
+					{Text: "👩 Kore", CallbackData: "voice_name:kore"},
+					{Text: "👩 Zephyr", CallbackData: "voice_name:zephyr"},
+				},
+				{
+					{Text: "👨 Puck", CallbackData: "voice_name:puck"},
+					{Text: "👨 Charon", CallbackData: "voice_name:charon"},
+					{Text: "👨 Fenrir", CallbackData: "voice_name:fenrir"},
+				},
 			},
 		}
-		msgVoz := fmt.Sprintf("🗣️ <b>Modo de Resposta do %s</b>\n\n• <b>Atual:</b> %s\n\nToque em uma opção abaixo ou envie <code>/audio</code>, <code>/texto</code> ou <code>/voz auto</code>:", botName, currentLabel)
+		msgVoz := fmt.Sprintf("🗣️ <b>Configurações de Voz do %s</b>\n\n• <b>Modo atual:</b> %s\n• <b>Voz atual:</b> <b>%s</b>\n\nToque nos botões abaixo para trocar o modo ou a voz:", botName, currentLabel, currentVoice)
 		sendTelegramMessage(token, userChatID, msgVoz, markup)
 		return
 	}
@@ -1576,8 +1676,8 @@ func handleIncomingMessage(token string, msg *struct {
 			sb.WriteString("🌑 <b>Tudo apagado na casa.</b>\n\n")
 		}
 
-		sb.WriteString(fmt.Sprintf("🤖 <b>Status do %s</b>\n\n• Sistema: Online\n• Modelo IA: <code>%s</code>\n• Mensagens enviadas: %d\n• Mensagens recebidas: %d\n• Hora: %s",
-			botName, lastModel, sent, recv, time.Now().Format("15:04:05")))
+		sb.WriteString(fmt.Sprintf("🤖 <b>Status do %s</b>\n\n• Sistema: Online\n• Modelo IA: <code>%s</code>\n• Voz TTS: <code>%s</code>\n• Mensagens enviadas: %d\n• Mensagens recebidas: %d\n• Hora: %s",
+			botName, lastModel, currentVoice, sent, recv, time.Now().Format("15:04:05")))
 
 		sendTelegramMessage(token, userChatID, sb.String(), nil)
 		return
@@ -1702,7 +1802,7 @@ func handleIncomingMessage(token string, msg *struct {
 
 type SendNotificationRequest struct {
 	Message string `json:"message"`
-	Target  string `json:"target"` // Nome do contato (ex: "Jhonatan", "Familia"), "todos", "admin", ou chat_id numérico
+	Target  string `json:"target"`
 }
 
 func sendNotificationToTargets(target, message string) ([]string, error) {
@@ -1806,13 +1906,14 @@ func handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		"status":              "Online",
 		"version":             AppVersion,
 		"bot_name":            settings.BotName,
-		"bot_username":       settings.BotUsername,
+		"bot_username":        settings.BotUsername,
 		"has_token":           settings.TelegramBotToken != "",
 		"has_gemini":          settings.GeminiAPIKey != "",
 		"gemini_model":        settings.GeminiModel,
 		"models_priority":     settings.ModelsPriority,
 		"last_model_used":     settings.LastModelUsed,
 		"voice_response_mode": settings.VoiceResponseMode,
+		"voice_name":          settings.VoiceName,
 		"admin_chat_id":       settings.AdminChatID,
 		"active_users":        activeCount,
 		"pending_users":       pendingCount,
@@ -1871,6 +1972,7 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			"models_priority":     settings.ModelsPriority,
 			"last_model_used":     settings.LastModelUsed,
 			"voice_response_mode": settings.VoiceResponseMode,
+			"voice_name":          settings.VoiceName,
 			"system_prompt":       settings.SystemPrompt,
 			"telegram_bot_token":  settings.TelegramBotToken,
 			"gemini_api_key":      settings.GeminiAPIKey,
@@ -1894,6 +1996,7 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			GeminiModel       string `json:"gemini_model"`
 			ModelsPriority    string `json:"models_priority"`
 			VoiceResponseMode string `json:"voice_response_mode"`
+			VoiceName         string `json:"voice_name"`
 			SystemPrompt      string `json:"system_prompt"`
 		}
 
@@ -1924,6 +2027,9 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		if payload.VoiceResponseMode != "" {
 			settings.VoiceResponseMode = strings.TrimSpace(payload.VoiceResponseMode)
 		}
+		if payload.VoiceName != "" {
+			settings.VoiceName = strings.TrimSpace(payload.VoiceName)
+		}
 		if payload.SystemPrompt != "" {
 			settings.SystemPrompt = strings.TrimSpace(payload.SystemPrompt)
 		}
@@ -1940,81 +2046,6 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func handleUsers(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		settingsMu.RLock()
-		userList := make([]*TelegramUser, 0, len(settings.TelegramUsers))
-		for _, u := range settings.TelegramUsers {
-			userList = append(userList, u)
-		}
-		settingsMu.RUnlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(userList)
-		return
-	}
-
-	if r.Method == http.MethodPost {
-		var req struct {
-			Action string `json:"action"` // "approve", "block", "set_admin", "rename", "delete"
-			ChatID string `json:"chat_id"`
-			Name   string `json:"name"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
-			return
-		}
-
-		settingsMu.Lock()
-		u, exists := settings.TelegramUsers[req.ChatID]
-		if !exists && req.Action != "delete" {
-			settingsMu.Unlock()
-			http.Error(w, `{"error":"Usuário não encontrado"}`, http.StatusNotFound)
-			return
-		}
-
-		token := settings.TelegramBotToken
-
-		switch req.Action {
-		case "approve":
-			u.Status = "allowed"
-			if req.Name != "" {
-				u.Name = req.Name
-			}
-			go sendTelegramMessage(token, req.ChatID, "🎉 <b>Seu acesso foi autorizado pelo Administrador!</b>", nil)
-		case "block":
-			u.Status = "blocked"
-		case "set_admin":
-			u.Status = "admin"
-			settings.AdminChatID = req.ChatID
-		case "rename":
-			if req.Name != "" {
-				u.Name = req.Name
-			}
-		case "delete":
-			delete(settings.TelegramUsers, req.ChatID)
-		}
-		settingsMu.Unlock()
-
-		_ = saveSettings()
-		updateSupervisorSensor()
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
-		return
-	}
-}
-
-func handleLogs(w http.ResponseWriter, r *http.Request) {
-	logsMu.RLock()
-	defer logsMu.RUnlock()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(recentLogs)
-}
-
-// ==========================================
-// Ingress Dashboard Web
-// ==========================================
 func handleHAEntities(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		entities := getHAEntities()
@@ -2092,8 +2123,80 @@ func handleHAEntities(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func handleUsers(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		settingsMu.RLock()
+		userList := make([]*TelegramUser, 0, len(settings.TelegramUsers))
+		for _, u := range settings.TelegramUsers {
+			userList = append(userList, u)
+		}
+		settingsMu.RUnlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(userList)
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		var req struct {
+			Action string `json:"action"`
+			ChatID string `json:"chat_id"`
+			Name   string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
+			return
+		}
+
+		settingsMu.Lock()
+		u, exists := settings.TelegramUsers[req.ChatID]
+		if !exists && req.Action != "delete" {
+			settingsMu.Unlock()
+			http.Error(w, `{"error":"Usuário não encontrado"}`, http.StatusNotFound)
+			return
+		}
+
+		token := settings.TelegramBotToken
+
+		switch req.Action {
+		case "approve":
+			u.Status = "allowed"
+			if req.Name != "" {
+				u.Name = req.Name
+			}
+			go sendTelegramMessage(token, req.ChatID, "🎉 <b>Seu acesso foi autorizado pelo Administrador!</b>", nil)
+		case "block":
+			u.Status = "blocked"
+		case "set_admin":
+			u.Status = "admin"
+			settings.AdminChatID = req.ChatID
+		case "rename":
+			if req.Name != "" {
+				u.Name = req.Name
+			}
+		case "delete":
+			delete(settings.TelegramUsers, req.ChatID)
+		}
+		settingsMu.Unlock()
+
+		_ = saveSettings()
+		updateSupervisorSensor()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+		return
+	}
+}
+
+func handleLogs(w http.ResponseWriter, r *http.Request) {
+	logsMu.RLock()
+	defer logsMu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(recentLogs)
+}
+
 // ==========================================
-// Ingress Dashboard Web
+// Ingress Dashboard Web (via go:embed)
 // ==========================================
 
 func handleDashboard(w http.ResponseWriter, r *http.Request) {
@@ -2102,643 +2205,10 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	htmlContent := `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>IABoT - Assistente Inteligente</title>
-  <style>
-    :root {
-      --bg: #090d16;
-      --card-bg: #131c2e;
-      --border: #22324d;
-      --primary: #06b6d4;
-      --primary-hover: #0891b2;
-      --accent: #a855f7;
-      --success: #10b981;
-      --warning: #f59e0b;
-      --danger: #ef4444;
-      --text: #f8fafc;
-      --text-muted: #94a3b8;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-    body { background-color: var(--bg); color: var(--text); padding: 20px; line-height: 1.5; }
-    .container { max-width: 950px; margin: 0 auto; }
-    .header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
-    .header-title { display: flex; align-items: center; gap: 14px; }
-    .header-title h1 { font-size: 24px; font-weight: 700; background: linear-gradient(135deg, #06b6d4, #a855f7); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-    .badge { display: inline-block; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 600; }
-    .badge-online { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
-    .badge-admin { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
-    .badge-allowed { background: rgba(16, 185, 129, 0.2); color: #34d399; }
-    .badge-pending { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
-    .nav-tabs { display: flex; gap: 8px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
-    .tab-btn { background: none; border: none; color: var(--text-muted); font-size: 14px; font-weight: 600; padding: 8px 16px; border-radius: 8px; cursor: pointer; transition: all 0.2s; }
-    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
-    .tab-btn.active { color: #fff; background: var(--primary); }
-    .tab-content { display: none; }
-    .tab-content.active { display: block; }
-    .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 20px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3); }
-    .card-title { font-size: 16px; font-weight: 600; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; }
-    .form-group { margin-bottom: 16px; }
-    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--text-muted); }
-    input[type="text"], input[type="password"], select, textarea { width: 100%; background: #070b13; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; color: #fff; font-size: 14px; }
-    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary); }
-    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 18px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; border: none; transition: 0.2s; }
-    .btn-primary { background: var(--primary); color: #fff; }
-    .btn-primary:hover { background: var(--primary-hover); }
-    .btn-success { background: var(--success); color: #fff; }
-    .btn-danger { background: var(--danger); color: #fff; }
-    .btn-sm { padding: 5px 10px; font-size: 12px; }
-    .table-container { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
-    th { padding: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border); font-size: 12px; text-transform: uppercase; }
-    td { padding: 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
-    .code-block { background: #070b13; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: monospace; font-size: 13px; color: #38bdf8; position: relative; white-space: pre-wrap; word-break: break-all; margin-top: 10px; }
-    .copy-btn { position: absolute; top: 10px; right: 10px; background: rgba(255, 255, 255, 0.1); border: none; color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 11px; cursor: pointer; }
-    .copy-btn:hover { background: rgba(255, 255, 255, 0.2); }
-    .step-box { background: rgba(6, 182, 212, 0.08); border-left: 4px solid var(--primary); padding: 12px 16px; border-radius: 0 8px 8px 0; margin-bottom: 14px; font-size: 14px; }
-    .step-num { font-weight: bold; color: #06b6d4; margin-right: 6px; }
-    .entity-item { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.06); gap: 10px; }
-    .entity-item:hover { background: rgba(255,255,255,0.03); }
-    .toast { position: fixed; bottom: 20px; right: 20px; background: #059669; color: #fff; padding: 12px 20px; border-radius: 8px; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.5); opacity: 0; pointer-events: none; transition: 0.3s; z-index: 100; }
-    .toast.show { opacity: 1; pointer-events: auto; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="header">
-      <div class="header-title">
-        <span style="font-size: 34px;">🤖</span>
-        <div>
-          <h1>IABoT Assistant</h1>
-          <p style="font-size: 13px; color: var(--text-muted);">Telegram Bot &amp; Gemini AI para Home Assistant</p>
-        </div>
-      </div>
-      <div>
-        <span class="badge badge-online" id="status-badge">● Online v` + AppVersion + `</span>
-      </div>
-    </div>
-
-    <div class="nav-tabs">
-      <button class="tab-btn active" onclick="switchTab('tab-settings', this)">⚙️ Configurações &amp; BotFather</button>
-      <button class="tab-btn" onclick="switchTab('tab-entities', this)">🏠 Entidades HA</button>
-      <button class="tab-btn" onclick="switchTab('tab-users', this)">👥 Usuários do Telegram</button>
-      <button class="tab-btn" onclick="switchTab('tab-cards', this)">📱 Cards Prontos (Mushroom)</button>
-      <button class="tab-btn" onclick="switchTab('tab-logs', this)">📋 Logs do Sistema</button>
-    </div>
-
-    <!-- TAB 1: Configurações -->
-    <div id="tab-settings" class="tab-content active">
-      <div id="bot-actions-bar" style="display: none; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; align-items: center;">
-        <a id="bot-chat-btn" href="https://t.me/BotFather" target="_blank" class="btn btn-primary">💬 Conversar com o Bot no Telegram</a>
-        <a href="https://t.me/BotFather" target="_blank" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;">⚙️ Gerenciar Bot no @BotFather</a>
-        <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleBotFatherTutorial()">❓ Guia @BotFather (Ajuda)</button>
-      </div>
-
-      <div id="botfather-tutorial" class="card" style="display: none;">
-        <div class="card-title">
-          <span>🚀 Como Criar seu Bot no Telegram com o @BotFather</span>
-          <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleBotFatherTutorial()">✕ Fechar</button>
-        </div>
-        <div class="step-box">
-          <span class="step-num">1.</span> Abra o <a href="https://t.me/BotFather" target="_blank" style="color: #06b6d4; text-decoration: underline; font-weight: bold;">@BotFather no Telegram</a> e clique em <b>Iniciar</b>.
-        </div>
-        <div class="step-box">
-          <span class="step-num">2.</span> Digite <code>/newbot</code>. Escolha o nome e o username.
-        </div>
-        <div class="step-box">
-          <span class="step-num">3.</span> O BotFather enviará seu <b>HTTP API Token</b>. Cole no campo abaixo e salve!
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>🔑 Credenciais &amp; Modelos Gemini</span>
-        </div>
-        <form id="settings-form" onsubmit="saveSettingsForm(event)">
-          <div class="form-group">
-            <label>Token HTTP API do Telegram Bot:</label>
-            <div style="display: flex; gap: 8px; align-items: center;">
-              <input type="password" id="telegram_bot_token" style="flex: 1;" placeholder="Cole aqui seu token do Telegram">
-              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="toggleTokenVisibility('telegram_bot_token', this)">👁️ Ver</button>
-              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="copyTokenValue('telegram_bot_token')" title="Copiar Token">📋</button>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Chat ID do Administrador (Principal):</label>
-            <input type="text" id="admin_chat_id" placeholder="Ex: 123456789">
-          </div>
-
-          <div class="form-group">
-            <label>Chave de API do Google Gemini (IA):</label>
-            <div style="display: flex; gap: 8px; align-items: center;">
-              <input type="password" id="gemini_api_key" style="flex: 1;" placeholder="Cole aqui sua chave do Google AI Studio">
-              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="toggleTokenVisibility('gemini_api_key', this)">👁️ Ver</button>
-              <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff; padding: 8px 12px;" onclick="copyTokenValue('gemini_api_key')" title="Copiar Chave">📋</button>
-            </div>
-          </div>
-
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-            <div class="form-group">
-              <label>Nome de Exibição do Bot:</label>
-              <input type="text" id="bot_name" value="Herbie">
-            </div>
-            <div class="form-group">
-              <label>Modelo Gemini Principal:</label>
-              <select id="gemini_model">
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Padrão / 500 RPD)</option>
-                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Econômico / 500 RPD)</option>
-                <option value="gemini-3.6-flash">gemini-3.6-flash (Mais Inteligente / 20 RPD)</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Fila de Fallback Automático:</label>
-            <input type="text" id="models_priority" value="gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-3.6-flash">
-          </div>
-
-          <div class="form-group">
-            <label>Modo de Resposta por Voz / Áudio no Telegram:</label>
-            <select id="voice_response_mode">
-              <option value="auto">Áudio se eu mandar áudio (Recomendado)</option>
-              <option value="always">Responder sempre por áudio (Voz)</option>
-              <option value="never">Responder sempre por texto</option>
-            </select>
-          </div>
-
-          <div class="form-group">
-            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-              <input type="checkbox" id="enable_ai" checked>
-              <span>Ativar Respostas Inteligentes com IA no Telegram</span>
-            </label>
-          </div>
-
-          <div class="form-group">
-            <label>Prompt de Personalidade do Sistema:</label>
-            <textarea id="system_prompt" rows="3"></textarea>
-          </div>
-
-          <div style="display: flex; gap: 12px; align-items: center;">
-            <button type="submit" class="btn btn-primary">💾 Salvar Configurações</button>
-            <button type="button" class="btn btn-success" onclick="testNotification()">🚀 Testar Envio no Telegram</button>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <!-- TAB NOVA: Entidades HA -->
-    <div id="tab-entities" class="tab-content">
-      <div class="card">
-        <div class="card-title">
-          <span>🏠 Controle de Entidades Visíveis e Controláveis</span>
-          <button class="btn btn-sm btn-primary" onclick="loadEntities()">🔄 Recarregar Lista</button>
-        </div>
-        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 14px;">
-          Marque abaixo <b>apenas</b> as luzes e interruptores que fazem sentido o bot enxergar e controlar. Desmarque itens internos como <i>display do ar-condicionado</i>, indicadores LED, etc.
-        </p>
-
-        <div class="form-group" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-          <input type="text" id="entity-search" placeholder="🔍 Filtrar por nome ou ID (ex: cozinha, sala, display)..." oninput="renderEntitiesList()" style="flex: 1; min-width: 240px;">
-          <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleAllVisibleEntities(true)">Marcar visíveis</button>
-          <button type="button" class="btn btn-sm" style="background: rgba(255,255,255,0.1); color: #fff;" onclick="toggleAllVisibleEntities(false)">Desmarcar visíveis</button>
-        </div>
-
-        <div id="entities-list-container" style="max-height: 420px; overflow-y: auto; background: #070b13; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px;">
-          <div style="padding: 16px; color: var(--text-muted);">Carregando entidades do Home Assistant...</div>
-        </div>
-
-        <button type="button" class="btn btn-primary" onclick="saveEntitiesFilter()">💾 Salvar Seleção de Entidades</button>
-      </div>
-    </div>
-
-    <!-- TAB 2: Usuários -->
-    <div id="tab-users" class="tab-content">
-      <div class="card">
-        <div class="card-title">
-          <span>👥 Controle de Usuários do Telegram</span>
-          <button class="btn btn-sm btn-primary" onclick="loadUsers()">🔄 Atualizar</button>
-        </div>
-        <div class="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th>Nome / Username</th>
-                <th>Chat ID</th>
-                <th>Status</th>
-                <th>Ações</th>
-              </tr>
-            </thead>
-            <tbody id="users-table-body">
-              <tr><td colspan="4" style="text-align: center; color: var(--text-muted);">Carregando usuários...</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
-    <!-- TAB 3: Cards Mushroom -->
-    <div id="tab-cards" class="tab-content">
-      <div class="card">
-        <div class="card-title"><span>Card 1: Notificação Rápida Personalizada (Estilo Mushroom)</span></div>
-        <div class="code-block" id="card-1">Carregando card personalizado...<button class="copy-btn" onclick="copySnippet('card-1')">Copiar</button></div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>Card 2: Grade de Mensagens com 1 Toque</span></div>
-        <div class="code-block" id="card-2">Carregando grade de avisos...<button class="copy-btn" onclick="copySnippet('card-2')">Copiar</button></div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>Card 3: Status IABoT &amp; Atalho para Ingress</span></div>
-        <div class="code-block" id="card-3">type: custom:mushroom-template-card
-primary: IABoT
-secondary: >-
-  👥 {{ state_attr('sensor.iabot_status', 'active_users') | default(1) }} usuários · 
-  {{ state_attr('sensor.iabot_status', 'messages_sent') | default(0) }} enviadas
-icon: mdi:robot-happy
-icon_color: light-blue
-multiline_secondary: true
-tap_action:
-  action: navigate
-  navigation_path: /iabot<button class="copy-btn" onclick="copySnippet('card-3')">Copiar</button></div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>⚙️ Configuração da Ação no configuration.yaml</span></div>
-        <div class="code-block" id="yaml-conf">rest_command:
-  iabot_telegram:
-    url: "http://127.0.0.1:8099/api/send_telegram"
-    method: POST
-    headers:
-      content-type: "application/json"
-    payload: '{"message": "{{ message }}", "target": "{{ target | default(\x27todos\x27) }}"}'<button class="copy-btn" onclick="copySnippet('yaml-conf')">Copiar</button></div>
-      </div>
-    </div>
-
-    <!-- TAB 4: Logs -->
-    <div id="tab-logs" class="tab-content">
-      <div class="card">
-        <div class="card-title">
-          <span>📋 Registro de Atividades Recentes</span>
-          <button class="btn btn-sm btn-primary" onclick="loadLogs()">🔄 Atualizar</button>
-        </div>
-        <div id="logs-container" style="max-height: 400px; overflow-y: auto; font-family: monospace; font-size: 12px; background: #070b13; padding: 12px; border-radius: 8px;">
-          Carregando logs...
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast" class="toast">Ação concluída com sucesso!</div>
-
-  <script>
-    let allHAEntities = [];
-
-    function showToast(msg) {
-      const t = document.getElementById('toast');
-      t.innerText = msg;
-      t.classList.add('show');
-      setTimeout(() => t.classList.remove('show'), 3000);
-    }
-
-    function switchTab(tabId, btnEl) {
-      document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
-      document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-      document.getElementById(tabId).classList.add('active');
-      if (btnEl) btnEl.classList.add('active');
-      if (tabId === 'tab-entities') loadEntities();
-      if (tabId === 'tab-users') loadUsers();
-      if (tabId === 'tab-logs') loadLogs();
-    }
-
-    async function loadEntities() {
-      try {
-        const res = await fetch('./api/ha_entities');
-        const data = await res.json();
-        allHAEntities = data.entities || [];
-        renderEntitiesList();
-      } catch (e) {
-        document.getElementById('entities-list-container').innerHTML = '<div style="padding:16px;color:#f87171;">Erro ao carregar entidades do HA.</div>';
-      }
-    }
-
-    function renderEntitiesList() {
-      const container = document.getElementById('entities-list-container');
-      const term = (document.getElementById('entity-search').value || '').toLowerCase();
-      const filtered = allHAEntities.filter(e =>
-        e.entity_id.toLowerCase().includes(term) || e.friendly_name.toLowerCase().includes(term)
-      );
-
-      if (filtered.length === 0) {
-        container.innerHTML = '<div style="padding:16px;color:var(--text-muted);">Nenhuma entidade encontrada.</div>';
-        return;
-      }
-
-      container.innerHTML = filtered.map(e => {
-        const stateColor = e.state === 'on' ? '#34d399' : '#94a3b8';
-        return '<label class="entity-item" style="cursor:pointer;margin:0;">' +
-          '<div style="display:flex;align-items:center;gap:10px;">' +
-            '<input type="checkbox" ' + (e.allowed ? 'checked' : '') + ' onchange="toggleSingleEntity(\x27' + e.entity_id + '\x27, this.checked)">' +
-            '<div>' +
-              '<div style="color:#fff;font-weight:600;font-size:13px;">' + escapeHtml(e.friendly_name) + '</div>' +
-              '<div style="color:var(--text-muted);font-family:monospace;font-size:11px;">' + escapeHtml(e.entity_id) + '</div>' +
-            '</div>' +
-          '</div>' +
-          '<span style="font-size:11px;font-weight:600;color:' + stateColor + ';">' + e.state.toUpperCase() + '</span>' +
-        '</label>';
-      }).join('');
-    }
-
-    function toggleSingleEntity(entityId, checked) {
-      const item = allHAEntities.find(e => e.entity_id === entityId);
-      if (item) item.allowed = checked;
-    }
-
-    function toggleAllVisibleEntities(checked) {
-      const term = (document.getElementById('entity-search').value || '').toLowerCase();
-      allHAEntities.forEach(e => {
-        if (e.entity_id.toLowerCase().includes(term) || e.friendly_name.toLowerCase().includes(term)) {
-          e.allowed = checked;
-        }
-      });
-      renderEntitiesList();
-    }
-
-    async function saveEntitiesFilter() {
-      const allowed = allHAEntities.filter(e => e.allowed).map(e => e.entity_id);
-      try {
-        const res = await fetch('./api/ha_entities', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ use_entity_filter: true, allowed_entities: allowed })
-        });
-        const d = await res.json();
-        if (d.success) {
-          showToast('✅ ' + allowed.length + ' entidades salvas no filtro!');
-        }
-      } catch (e) {
-        alert('Erro ao salvar entidades: ' + e);
-      }
-    }
-
-    function toggleBotFatherTutorial() {
-      const el = document.getElementById('botfather-tutorial');
-      el.style.display = (el.style.display === 'none' || el.style.display === '') ? 'block' : 'none';
-    }
-
-    function updateBotActions(d) {
-      const hasToken = !!d.has_token;
-      const botName = d.bot_name || 'Herbie';
-      const botUsername = d.bot_username || '';
-      const tutorial = document.getElementById('botfather-tutorial');
-      const actionsBar = document.getElementById('bot-actions-bar');
-      const chatBtn = document.getElementById('bot-chat-btn');
-
-      if (hasToken) {
-        tutorial.style.display = 'none';
-        actionsBar.style.display = 'flex';
-        if (botUsername) {
-          chatBtn.innerText = '💬 Abrir ' + botName + ' (@' + botUsername + ') no Telegram';
-          chatBtn.href = 'https://t.me/' + botUsername;
-        } else {
-          chatBtn.innerText = '💬 Abrir ' + botName + ' no Telegram';
-          chatBtn.href = 'https://t.me/BotFather';
-        }
-      } else {
-        tutorial.style.display = 'block';
-        actionsBar.style.display = 'none';
-      }
-    }
-
-    function updateDynamicCards(users) {
-      const approved = (users || []).filter(u => u.status === 'admin' || u.status === 'allowed');
-      let targetUser = 'Familia';
-      if (approved.length > 1) {
-        targetUser = approved[1].name || approved[1].username || 'Familia';
-      } else if (approved.length > 0) {
-        targetUser = approved[0].name || approved[0].username || 'Familia';
-      }
-
-      const card1 = 'type: custom:mushroom-template-card\n' +
-        'primary: Avisar ' + targetUser + '\n' +
-        'secondary: >-\n' +
-        '  Toque = "Chegando!" | Segure = Digitar\n' +
-        'icon: mdi:send-circle\n' +
-        'icon_color: green\n' +
-        'multiline_secondary: true\n' +
-        'tap_action:\n' +
-        '  action: perform-action\n' +
-        '  perform_action: rest_command.iabot_telegram\n' +
-        '  data:\n' +
-        '    target: ' + targetUser + '\n' +
-        '    message: 🚗 Estou a caminho de casa agora!';
-      const c1El = document.getElementById('card-1');
-      if (c1El) c1El.innerHTML = card1 + '<button class="copy-btn" onclick="copySnippet(\'card-1\')">Copiar</button>';
-
-      const card2 = 'type: grid\n' +
-        'columns: 3\n' +
-        'square: false\n' +
-        'cards:\n' +
-        '  - type: custom:mushroom-template-card\n' +
-        '    primary: Chegando!\n' +
-        '    icon: mdi:car-hatchback\n' +
-        '    icon_color: green\n' +
-        '    tap_action:\n' +
-        '      action: perform-action\n' +
-        '      perform_action: rest_command.iabot_telegram\n' +
-        '      data:\n' +
-        '        target: todos\n' +
-        '        message: 🚗 Estou a caminho de casa agora!\n\n' +
-        '  - type: custom:mushroom-template-card\n' +
-        '    primary: Recado\n' +
-        '    icon: mdi:message-text\n' +
-        '    icon_color: amber\n' +
-        '    tap_action:\n' +
-        '      action: perform-action\n' +
-        '      perform_action: rest_command.iabot_telegram\n' +
-        '      data:\n' +
-        '        target: ' + targetUser + '\n' +
-        '        message: 🛒 Precisa de algo do mercado?\n\n' +
-        '  - type: custom:mushroom-template-card\n' +
-        '    primary: Boa Noite\n' +
-        '    icon: mdi:weather-night\n' +
-        '    icon_color: indigo\n' +
-        '    tap_action:\n' +
-        '      action: perform-action\n' +
-        '      perform_action: rest_command.iabot_telegram\n' +
-        '      data:\n' +
-        '        target: todos\n' +
-        '        message: 🌙 Casa em modo descanso. Boa noite!';
-      const c2El = document.getElementById('card-2');
-      if (c2El) c2El.innerHTML = card2 + '<button class="copy-btn" onclick="copySnippet(\'card-2\')">Copiar</button>';
-    }
-
-    async function loadSettings() {
-      try {
-        const res = await fetch('./api/settings');
-        const d = await res.json();
-        document.getElementById('bot_name').value = d.bot_name || 'Herbie';
-        document.getElementById('admin_chat_id').value = d.admin_chat_id || '';
-        document.getElementById('gemini_model').value = d.gemini_model || 'gemini-3.5-flash-lite';
-        document.getElementById('models_priority').value = d.models_priority || 'gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-3.6-flash';
-        document.getElementById('voice_response_mode').value = d.voice_response_mode || 'auto';
-        document.getElementById('enable_ai').checked = d.enable_ai !== false;
-        document.getElementById('system_prompt').value = d.system_prompt || '';
-        if (d.telegram_bot_token) document.getElementById('telegram_bot_token').value = d.telegram_bot_token;
-        if (d.gemini_api_key) document.getElementById('gemini_api_key').value = d.gemini_api_key;
-        updateBotActions(d);
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    function toggleTokenVisibility(inputId, btn) {
-      const input = document.getElementById(inputId);
-      if (input.type === 'password') {
-        input.type = 'text';
-        btn.innerText = '🙈 Ocultar';
-      } else {
-        input.type = 'password';
-        btn.innerText = '👁️ Ver';
-      }
-    }
-
-    function copyTokenValue(inputId) {
-      const val = document.getElementById(inputId).value;
-      if (!val) return alert('Nenhum valor para copiar.');
-      navigator.clipboard.writeText(val).then(() => showToast('Copiado com sucesso!'));
-    }
-
-    async function saveSettingsForm(e) {
-      e.preventDefault();
-      const payload = {
-        bot_name: document.getElementById('bot_name').value,
-        admin_chat_id: document.getElementById('admin_chat_id').value,
-        gemini_model: document.getElementById('gemini_model').value,
-        models_priority: document.getElementById('models_priority').value,
-        voice_response_mode: document.getElementById('voice_response_mode').value,
-        enable_ai: document.getElementById('enable_ai').checked,
-        system_prompt: document.getElementById('system_prompt').value,
-        telegram_bot_token: document.getElementById('telegram_bot_token').value,
-        gemini_api_key: document.getElementById('gemini_api_key').value
-      };
-      try {
-        const res = await fetch('./api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const d = await res.json();
-        if (d.success) {
-          showToast('Configurações salvas com sucesso!');
-          loadSettings();
-        }
-      } catch (e) {
-        alert('Erro ao salvar: ' + e);
-      }
-    }
-
-    async function loadUsers() {
-      try {
-        const res = await fetch('./api/users');
-        const users = await res.json();
-        const tbody = document.getElementById('users-table-body');
-        if (!users || users.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: var(--text-muted);">Nenhum usuário detectado ainda.</td></tr>';
-          return;
-        }
-        updateDynamicCards(users);
-        tbody.innerHTML = users.map(u => {
-          let badgeClass = 'badge-allowed';
-          if (u.status === 'admin') badgeClass = 'badge-admin';
-          if (u.status === 'pending' || u.status === 'blocked') badgeClass = 'badge-pending';
-
-          var btns = '';
-          if (u.status === 'pending') btns += '<button class="btn btn-sm btn-success" onclick="userAction(\x27approve\x27, \x27' + u.chat_id + '\x27)">Aprovar</button> ';
-          if (u.status !== 'blocked' && u.status !== 'admin') btns += '<button class="btn btn-sm btn-danger" onclick="userAction(\x27block\x27, \x27' + u.chat_id + '\x27)">Bloquear</button> ';
-          if (u.status === 'blocked') btns += '<button class="btn btn-sm btn-success" onclick="userAction(\x27approve\x27, \x27' + u.chat_id + '\x27)">Desbloquear</button> ';
-
-          return '<tr>' +
-            '<td><b>' + escapeHtml(u.name || 'Desconhecido') + '</b> ' + (u.username ? '@' + escapeHtml(u.username) : '') + '</td>' +
-            '<td><code>' + u.chat_id + '</code></td>' +
-            '<td><span class="badge ' + badgeClass + '">' + u.status.toUpperCase() + '</span></td>' +
-            '<td>' + btns + '</td>' +
-          '</tr>';
-        }).join('');
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    async function userAction(action, chatId) {
-      try {
-        await fetch('./api/users', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: action, chat_id: chatId })
-        });
-        showToast('Ação concluída!');
-        loadUsers();
-      } catch (e) {
-        alert(e);
-      }
-    }
-
-    async function testNotification() {
-      try {
-        const res = await fetch('./api/test_notification', { method: 'POST' });
-        const d = await res.json();
-        if (d.success) showToast('✅ Mensagem enviada com sucesso ao Telegram!');
-        else alert('Erro: ' + (d.error || 'Falha desconhecida'));
-      } catch (e) {
-        alert('Erro: ' + e);
-      }
-    }
-
-    async function loadLogs() {
-      try {
-        const res = await fetch('./api/logs');
-        const logs = await res.json();
-        const container = document.getElementById('logs-container');
-        if (!logs || logs.length === 0) {
-          container.innerHTML = '<span style="color: var(--text-muted)">Sem registros no momento.</span>';
-          return;
-        }
-        container.innerHTML = logs.map(l => {
-          let color = '#06b6d4';
-          if (l.type === 'WARN') color = '#f59e0b';
-          if (l.type === 'IA') color = '#a855f7';
-          if (l.type === 'HA') color = '#10b981';
-          if (l.type === 'VOICE') color = '#ec4899';
-          return '<div style="margin-bottom: 4px;"><span style="color: var(--text-muted)">[' + l.timestamp + ']</span> <b style="color: ' + color + '">[' + l.type + ']</b> ' + escapeHtml(l.message) + '</div>';
-        }).join('');
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    function copySnippet(elementId) {
-      const text = document.getElementById(elementId).innerText.replace('Copiar', '').trim();
-      navigator.clipboard.writeText(text).then(() => showToast('Copiado para a área de transferência!'));
-    }
-
-    function escapeHtml(str) {
-      return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
-
-    document.addEventListener('DOMContentLoaded', () => {
-      loadSettings();
-      loadUsers();
-      setInterval(loadLogs, 10000);
-    });
-  </script>
-</body>
-</html>`
-
+	rendered := strings.ReplaceAll(dashboardHTML, "{{APP_VERSION}}", AppVersion)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(htmlContent))
+	_, _ = w.Write([]byte(rendered))
 }
 
 func main() {
@@ -2807,5 +2277,3 @@ func main() {
 	defer shutdownCancel()
 	_ = server.Shutdown(shutdownCtx)
 }
-
-
