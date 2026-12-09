@@ -1194,27 +1194,23 @@ func buildGeminiTools(petName string) []GeminiTool {
 			FunctionDeclarations: []GeminiFunctionDecl{
 				{
 					Name:        "registrar_consumo_pet",
-					Description: fmt.Sprintf("Registra no banco SQLite que o %s comeu (ração/comida/patê em g) ou bebeu água (em ml). Se o usuário informar comida E água na mesma frase, chame esta função duas vezes.", petName),
+					Description: fmt.Sprintf("Registra no banco SQLite que o %s comeu comida (em g) ou bebeu água (em ml). O pet só come um tipo de comida, então comida é comida e água é água. Se o usuário informar comida E água na mesma frase, chame esta função duas vezes.", petName),
 					Parameters: map[string]interface{}{
 						"type": "OBJECT",
 						"properties": map[string]interface{}{
 							"tipo": map[string]interface{}{
 								"type":        "STRING",
 								"enum":        []string{"comida", "agua"},
-								"description": "Use 'comida' para ração/patê/petisco ou 'agua' para água.",
+								"description": "Use 'comida' para comida ou 'agua' para água. O pet só come um tipo de comida, então comida é sempre 'comida'.",
 							},
 							"quantidade": map[string]interface{}{
 								"type":        "NUMBER",
-								"description": "Quantidade numérica consumida (ex: 26, 15, 10).",
+								"description": "Quantidade numérica consumida (ex: 26, 15, 5).",
 							},
 							"unidade": map[string]interface{}{
 								"type":        "STRING",
 								"enum":        []string{"g", "ml"},
 								"description": "Use 'g' para comida e 'ml' para água.",
-							},
-							"observacao": map[string]interface{}{
-								"type":        "STRING",
-								"description": "Breve descrição opcional (ex: comida, agua, patê).",
 							},
 						},
 						"required": []string{"tipo", "quantidade", "unidade"},
@@ -1289,14 +1285,10 @@ func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[str
 				unidade = "g"
 			}
 		}
-		obs, _ := fc.Args["observacao"].(string)
-		if obs == "" {
-			obs = tipo
-		}
 		if qtd <= 0 {
 			return map[string]interface{}{"ok": false, "error": "quantidade inválida"}, false, ""
 		}
-		if err := saveThorRecord(tipo, qtd, unidade, obs, userName); err != nil {
+		if err := saveThorRecord(tipo, qtd, unidade, "", userName); err != nil {
 			return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
 		}
 		comidaHoje, aguaHoje, _ := getThorTodayTotals()

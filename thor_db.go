@@ -103,7 +103,7 @@ func saveThorRecord(tipo string, qtd float64, unidade, obs, usuario string) erro
 	thorDBMu.Lock()
 	_, err := thorDB.Exec(
 		`INSERT INTO registros_thor (data_hora, tipo, quantidade, unidade, observacao, registrado_por, pet) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		nowLocalString(), tipo, qtd, unidade, strings.TrimSpace(obs), usuario, petName,
+		nowLocalString(), tipo, qtd, unidade, "", usuario, petName,
 	)
 	thorDBMu.Unlock()
 
@@ -174,17 +174,30 @@ func deleteLastTodayThorRecord() (int, string, float64, string, error) {
 	return id, tipo, qtd, unidade, nil
 }
 
+func getThorDateTotals(dateStr string) (comidaTotal float64, aguaTotal float64) {
+	if thorDB == nil {
+		return 0, 0
+	}
+
+	thorDBMu.Lock()
+	defer thorDBMu.Unlock()
+
+	_ = thorDB.QueryRow(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'comida' AND substr(data_hora, 1, 10) = ?`, dateStr).Scan(&comidaTotal)
+	_ = thorDB.QueryRow(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'agua' AND substr(data_hora, 1, 10) = ?`, dateStr).Scan(&aguaTotal)
+
+	return comidaTotal, aguaTotal
+}
+
 func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistro string) {
 	if thorDB == nil {
 		return 0, 0, ""
 	}
 	hoje := nowLocalString()[:10]
+	comidaTotal, aguaTotal = getThorDateTotals(hoje)
 
 	thorDBMu.Lock()
 	defer thorDBMu.Unlock()
 
-	_ = thorDB.QueryRow(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'comida' AND data_hora LIKE ?`, hoje+"%").Scan(&comidaTotal)
-	_ = thorDB.QueryRow(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'agua' AND data_hora LIKE ?`, hoje+"%").Scan(&aguaTotal)
 	_ = thorDB.QueryRow(`SELECT COALESCE(data_hora || ' (' || quantidade || unidade || ' ' || tipo || ')', '') FROM registros_thor ORDER BY id DESC LIMIT 1`).Scan(&ultimoRegistro)
 
 	return comidaTotal, aguaTotal, ultimoRegistro
@@ -213,20 +226,19 @@ func getThorTypeStats(tipo string) thorTipoStats {
 	return st
 }
 
-// Lista todos os registros individuais de hoje com ID e horário (HH:MM)
-func getThorTodayDetails() string {
+// Lista todos os registros individuais de uma data com ID e horário (HH:MM)
+func getThorDateDetails(dateStr string) string {
 	if thorDB == nil {
 		return ""
 	}
-	hoje := nowLocalString()[:10]
 
 	thorDBMu.Lock()
 	rows, err := thorDB.Query(`
-		SELECT id, substr(data_hora, 12, 5) AS hora, tipo, quantidade, unidade, COALESCE(observacao, '')
+		SELECT id, substr(data_hora, 12, 5) AS hora, tipo, quantidade, unidade
 		FROM registros_thor
 		WHERE substr(data_hora, 1, 10) = ?
 		ORDER BY id ASC
-	`, hoje)
+	`, dateStr)
 	if err != nil {
 		thorDBMu.Unlock()
 		return ""
@@ -236,22 +248,23 @@ func getThorTodayDetails() string {
 	var sb strings.Builder
 	for rows.Next() {
 		var id int
-		var hora, tipo, unidade, obs string
+		var hora, tipo, unidade string
 		var qtd float64
-		if err := rows.Scan(&id, &hora, &tipo, &qtd, &unidade, &obs); err == nil {
+		if err := rows.Scan(&id, &hora, &tipo, &qtd, &unidade); err == nil {
 			tipoLabel := "comida"
 			if tipo == "agua" {
 				tipoLabel = "água"
 			}
-			if obs != "" && !strings.EqualFold(obs, tipo) && !strings.EqualFold(obs, tipoLabel) {
-				sb.WriteString(fmt.Sprintf("• [#%d] %s — %.0f%s de %s (%s)\n", id, hora, qtd, unidade, tipoLabel, obs))
-			} else {
-				sb.WriteString(fmt.Sprintf("• [#%d] %s — %.0f%s de %s\n", id, hora, qtd, unidade, tipoLabel))
-			}
+			sb.WriteString(fmt.Sprintf("• [#%d] %s — %.0f%s de %s\n", id, hora, qtd, unidade, tipoLabel))
 		}
 	}
 	thorDBMu.Unlock()
 	return sb.String()
+}
+
+// Lista todos os registros individuais de hoje com ID e horário (HH:MM)
+func getThorTodayDetails() string {
+	return getThorDateDetails(nowLocalString()[:10])
 }
 
 type thorDiaResumo struct {
@@ -397,19 +410,35 @@ func tryQuickThorShorthand(text, userName string) (spoken string, summary string
 // Relatório direto em HTML para o comando /thor (sem depender da IA)
 func formatThorDirectReport() string {
 	petName, _, _ := getPetSettings()
+	now := nowLocalTime()
+	hoje := now.Format("2006-01-02")
+	ontem := now.AddDate(0, 0, -1).Format("2006-01-02")
 	comidaHoje, aguaHoje, _ := getThorTodayTotals()
 	detalhesHoje := getThorTodayDetails()
 	dias, totalComida, totalAgua := queryThorLast7Days()
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("🐶 <b>Relatório do %s (Banco SQLite)</b>\n\n", petName))
-	sb.WriteString(fmt.Sprintf("📅 <b>Hoje (%s):</b>\n", nowLocalString()[:10]))
-	if detalhesHoje != "" {
-		sb.WriteString(detalhesHoje)
+	if now.Hour() < 6 && comidaHoje == 0 && aguaHoje == 0 {
+		comidaOntem, aguaOntem := getThorDateTotals(ontem)
+		detalhesOntem := getThorDateDetails(ontem)
+		sb.WriteString(fmt.Sprintf("🌙 <b>Ontem (%s — último dia fechado):</b>\n", ontem))
+		if detalhesOntem != "" {
+			sb.WriteString(detalhesOntem)
+		} else {
+			sb.WriteString("• Nenhum registro ontem.\n")
+		}
+		sb.WriteString(fmt.Sprintf("➡️ <b>Total de ontem:</b> %.0fg comida | %.0fml água\n", comidaOntem, aguaOntem))
+		sb.WriteString(fmt.Sprintf("\n📅 <b>Hoje (%s):</b> 0g comida | 0ml água (dia recém começou)\n", hoje))
 	} else {
-		sb.WriteString("• Nenhum registro hoje ainda.\n")
+		sb.WriteString(fmt.Sprintf("📅 <b>Hoje (%s):</b>\n", hoje))
+		if detalhesHoje != "" {
+			sb.WriteString(detalhesHoje)
+		} else {
+			sb.WriteString("• Nenhum registro hoje ainda.\n")
+		}
+		sb.WriteString(fmt.Sprintf("➡️ <b>Total de hoje:</b> %.0fg comida | %.0fml água\n", comidaHoje, aguaHoje))
 	}
-	sb.WriteString(fmt.Sprintf("➡️ <b>Total de hoje:</b> %.0fg comida | %.0fml água\n", comidaHoje, aguaHoje))
 
 	qtdDias := len(dias)
 	if qtdDias > 0 {
@@ -511,21 +540,33 @@ func buildThorContext() string {
 		return ""
 	}
 	petName, foodGoal, waterGoal := getPetSettings()
+	now := nowLocalTime()
+	hoje := now.Format("2006-01-02")
+	ontem := now.AddDate(0, 0, -1).Format("2006-01-02")
 	comida, agua, _ := getThorTodayTotals()
+	comidaOntem, aguaOntem := getThorDateTotals(ontem)
 	detalhesHoje := getThorTodayDetails()
 	resumoSemanal := getThorWeeklySummary()
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("\n\nCONTROLE DE ALIMENTAÇÃO DO PET %s (FONTE OFICIAL SQLITE):\n", strings.ToUpper(petName)))
-	sb.WriteString(fmt.Sprintf("- Hoje (%s) total acumulado até este segundo: %.0fg de comida (meta %.0fg) | %.0fml de água (meta %.0fml)\n", nowLocalString()[:10], comida, foodGoal, agua, waterGoal))
+	if now.Hour() < 6 && comida == 0 && agua == 0 {
+		sb.WriteString(fmt.Sprintf("- ATENÇÃO (MADRUGADA / TARDE DA NOITE): Agora são %02d:%02d e o dia de hoje (%s) recém começou e está zerado (0g/0ml). Se o usuário perguntar quanto o %s comeu ou bebeu, responda de forma RESUMIDA com o fechamento do dia anterior (ontem, %s: %.0fg de comida e %.0fml de água), mencionando apenas de passagem que hoje ainda não há registros.\n", now.Hour(), now.Minute(), hoje, petName, ontem, comidaOntem, aguaOntem))
+		if detalhesOntem := getThorDateDetails(ontem); detalhesOntem != "" {
+			sb.WriteString(fmt.Sprintf("- Registros individuais de ontem (%s):\n", ontem))
+			sb.WriteString(detalhesOntem)
+		}
+	}
+	sb.WriteString(fmt.Sprintf("- Hoje (%s) total acumulado até este segundo: %.0fg de comida (meta %.0fg) | %.0fml de água (meta %.0fml)\n", hoje, comida, foodGoal, agua, waterGoal))
+	sb.WriteString(fmt.Sprintf("- Ontem (%s) fechamento: %.0fg de comida | %.0fml de água\n", ontem, comidaOntem, aguaOntem))
 	if detalhesHoje != "" {
 		sb.WriteString("- Registros individuais de hoje com [#ID] e horários:\n")
 		sb.WriteString(detalhesHoje)
 	}
 	sb.WriteString(resumoSemanal)
-	sb.WriteString(fmt.Sprintf("- REGRA 1 (NOVO REGISTRO): Sempre que o usuário informar que deu comida, patê, ração ou água para o %s, chame a função registrar_consumo_pet (ou inclua [[THOR_LOG:tipo:quantidade:unidade:observacao]] caso esteja em modelo sem tools) e confirme APENAS o que acabou de ser dado (sem calcular o novo total, pois o sistema anexa o extrato real automaticamente).\n", petName))
+	sb.WriteString(fmt.Sprintf("- REGRA 1 (NOVO REGISTRO): O %s só come um único tipo de comida — comida é sempre apenas 'comida' (sem distinguir ração/patê/petisco) e água é sempre apenas 'agua'. Sempre que o usuário informar que o %s comeu ou bebeu água, chame registrar_consumo_pet(tipo, quantidade, unidade) com observacao vazia (ou inclua [[THOR_LOG:tipo:quantidade:unidade:]] caso esteja em modelo sem tools) e confirme APENAS o que acabou de ser dado.\n", petName, petName))
 	sb.WriteString("- REGRA 2 (APAGAR REGISTRO): Se o usuário pedir para apagar/desconsiderar um lançamento errado, chame apagar_registro_pet(id) usando o [#ID] exato da lista acima (ou [[THOR_DEL:ID]]).\n")
-	sb.WriteString("- REGRA 3 (CONSULTA): Se apenas perguntar como foi hoje ou a semana, responda usando EXATAMENTE os números e horários da lista acima.\n")
+	sb.WriteString("- REGRA 3 (CONSULTA): Se apenas perguntar como foi hoje ou a semana, responda usando EXATAMENTE os números e horários da lista acima (lembrando da regra da madrugada caso hoje recém tenha começado zerado).\n")
 	return sb.String()
 }
 
