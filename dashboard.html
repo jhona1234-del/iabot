@@ -84,6 +84,7 @@
       <button class="tab-btn active" onclick="switchTab('tab-settings', this)">⚙️ Configurações &amp; Voz</button>
       <button class="tab-btn" onclick="switchTab('tab-entities', this)">🏠 Entidades HA</button>
       <button class="tab-btn" onclick="switchTab('tab-users', this)">👥 Usuários do Telegram</button>
+      <button class="tab-btn" onclick="switchTab('tab-conversations', this)">💬 Conversas</button>
       <button class="tab-btn" onclick="switchTab('tab-cards', this)">📱 Cards Mushroom</button>
       <button class="tab-btn" onclick="switchTab('tab-logs', this)">📋 Logs do Sistema</button>
     </div>
@@ -143,19 +144,35 @@
               <label>Modelo Gemini Principal:</label>
               <select id="gemini_model">
                 <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (500 RPD / 15 RPM)</option>
-                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (500 RPD / 15 RPM)</option>
-                <option value="gemma-4-31b-it">gemma-4-31b-it (14.400 RPD / 30 RPM)</option>
                 <option value="gemini-3.8-flash">gemini-3.8-flash (20 RPD / 5 RPM)</option>
+                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (500 RPD / 15 RPM)</option>
+                <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Fallback estável)</option>
+                <option value="gemma-4-31b-it">gemma-4-31b-it (14.400 RPD / 30 RPM)</option>
               </select>
             </div>
           </div>
 
           <div class="form-group">
             <label>Fila de Fallback Automático (Tentativa Instantânea e Silenciosa):</label>
-            <input type="text" id="models_priority" value="gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash">
+            <input type="text" id="models_priority" value="gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it">
             <small style="color: var(--text-muted); display: block; margin-top: 4px;">
-              💡 Soma até <b>15.420 requisições/dia</b> combinando Flash Lite (500+500), Gemma 4 31B (14.400) e 3.8 Flash (20).
+              💡 Fallback instantâneo com timeout de 15s por modelo para evitar travamentos em picos de demanda.
             </small>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px;">
+            <div class="form-group">
+              <label>🐾 Nome do Pet:</label>
+              <input type="text" id="pet_name" value="Thor" placeholder="Thor">
+            </div>
+            <div class="form-group">
+              <label>🍖 Meta Comida (g/dia):</label>
+              <input type="number" id="pet_food_goal" value="140" min="1">
+            </div>
+            <div class="form-group">
+              <label>💧 Meta Água (ml/dia):</label>
+              <input type="number" id="pet_water_goal" value="80" min="1">
+            </div>
           </div>
 
           <div class="grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
@@ -288,6 +305,19 @@ tap_action:
       </div>
     </div>
 
+    <!-- TAB 3B: Conversas Persistentes -->
+    <div id="tab-conversations" class="tab-content">
+      <div class="card">
+        <div class="card-title">
+          <span>💬 Histórico Persistente de Conversas (SQLite)</span>
+          <button class="btn btn-sm btn-primary" onclick="loadConversations()">🔄 Atualizar</button>
+        </div>
+        <div id="conversations-container" style="max-height: 520px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;">
+          Carregando conversas...
+        </div>
+      </div>
+    </div>
+
     <!-- TAB 5: Logs -->
     <div id="tab-logs" class="tab-content">
       <div class="card">
@@ -321,6 +351,7 @@ tap_action:
       if (btnEl) btnEl.classList.add('active');
       if (tabId === 'tab-entities') loadEntities();
       if (tabId === 'tab-users') loadUsers();
+      if (tabId === 'tab-conversations') loadConversations();
       if (tabId === 'tab-logs') loadLogs();
     }
 
@@ -490,9 +521,12 @@ cards:
         document.getElementById('bot_name').value = d.bot_name || 'Herbie';
         document.getElementById('admin_chat_id').value = d.admin_chat_id || '';
         document.getElementById('gemini_model').value = d.gemini_model || 'gemini-3.5-flash-lite';
-        document.getElementById('models_priority').value = d.models_priority || 'gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash';
+        document.getElementById('models_priority').value = d.models_priority || 'gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it';
         document.getElementById('voice_response_mode').value = d.voice_response_mode || 'auto';
-        document.getElementById('voice_name').value = d.voice_name || 'Aoede';
+        document.getElementById('voice_name').value = d.voice_name || 'Fenrir';
+        document.getElementById('pet_name').value = d.pet_name || 'Thor';
+        document.getElementById('pet_food_goal').value = d.pet_food_goal || 140;
+        document.getElementById('pet_water_goal').value = d.pet_water_goal || 80;
         document.getElementById('enable_ai').checked = d.enable_ai !== false;
         document.getElementById('system_prompt').value = d.system_prompt || '';
         if (d.telegram_bot_token) document.getElementById('telegram_bot_token').value = d.telegram_bot_token;
@@ -529,6 +563,9 @@ cards:
         models_priority: document.getElementById('models_priority').value,
         voice_response_mode: document.getElementById('voice_response_mode').value,
         voice_name: document.getElementById('voice_name').value,
+        pet_name: document.getElementById('pet_name').value,
+        pet_food_goal: parseFloat(document.getElementById('pet_food_goal').value) || 140,
+        pet_water_goal: parseFloat(document.getElementById('pet_water_goal').value) || 80,
         enable_ai: document.getElementById('enable_ai').checked,
         system_prompt: document.getElementById('system_prompt').value,
         telegram_bot_token: document.getElementById('telegram_bot_token').value,
@@ -604,6 +641,32 @@ cards:
         else alert('Erro: ' + (d.error || 'Falha desconhecida'));
       } catch (e) {
         alert('Erro: ' + e);
+      }
+    }
+
+    async function loadConversations() {
+      const container = document.getElementById('conversations-container');
+      try {
+        const res = await fetch('./api/conversations?limit=80');
+        const data = await res.json();
+        const list = data.conversations || [];
+        if (list.length === 0) {
+          container.innerHTML = '<div style="color: var(--text-muted); padding: 12px;">Nenhuma conversa gravada no banco SQLite ainda.</div>';
+          return;
+        }
+        container.innerHTML = list.map(c => {
+          const badge = c.origem === 'voz' ? '🎙️ Voz' : '💬 Texto';
+          return `<div style="background: rgba(15, 23, 42, 0.75); border: 1px solid var(--border); border-radius: 10px; padding: 12px;">
+            <div style="display:flex; justify-content:space-between; font-size:12px; color: var(--text-muted); margin-bottom: 6px; flex-wrap:wrap; gap:6px;">
+              <span><b>${escapeHtml(c.usuario)}</b> · ${badge}</span>
+              <span>${escapeHtml(c.data_hora)} · <code>${escapeHtml(c.modelo || '-')}</code> (${c.tokens || 0} tok)</span>
+            </div>
+            <div style="font-size:13px; color:#e2e8f0; margin-bottom:6px;"><b>Você:</b> ${escapeHtml(c.mensagem_usuario)}</div>
+            <div style="font-size:13px; color:#93c5fd; white-space:pre-wrap;"><b>Herbie:</b> ${escapeHtml(c.resposta_ia)}</div>
+          </div>`;
+        }).join('');
+      } catch (e) {
+        container.innerHTML = '<div style="color:#f87171;">Erro ao carregar conversas.</div>';
       }
     }
 

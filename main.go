@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.6.0"
+	AppVersion       = "1.6.2"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -62,6 +63,9 @@ type IABoTSettings struct {
 	LastModelUsed     string                   `json:"last_model_used"`
 	VoiceResponseMode string                   `json:"voice_response_mode"` // "auto", "always", "never"
 	VoiceName         string                   `json:"voice_name"`          // "Aoede", "Kore", "Zephyr", "Leda", "Puck", "Charon", "Fenrir", "Orus"
+	PetName           string                   `json:"pet_name"`
+	PetFoodGoal       float64                  `json:"pet_food_goal"`
+	PetWaterGoal      float64                  `json:"pet_water_goal"`
 	SystemPrompt      string                   `json:"system_prompt"`
 	TelegramUsers     map[string]*TelegramUser `json:"telegram_users"`
 	UseEntityFilter   bool                     `json:"use_entity_filter"`
@@ -84,10 +88,14 @@ var (
 
 	defaultModelsPriority = []string{
 		"gemini-3.5-flash-lite",
-		"gemini-3.1-flash-lite",
-		"gemma-4-31b-it",
 		"gemini-3.8-flash",
+		"gemini-3.1-flash-lite",
+		"gemini-2.5-flash-lite",
+		"gemma-4-31b-it",
 	}
+
+	reAction      = regexp.MustCompile(`(?i)\[ACTION:\s*([^\]]+)\]`)
+	reTranscricao = regexp.MustCompile(`(?is)\[\[TRANSCRICAO:\s*([^\]]+)\]\]`)
 
 	ttsModelsPriority = []string{
 		"gemini-3.8-flash-lite-tts",
@@ -131,10 +139,13 @@ func loadSettings() {
 		BotName:           "Herbie",
 		EnableAI:          true,
 		GeminiModel:       "gemini-3.5-flash-lite",
-		ModelsPriority:    "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash",
+		ModelsPriority:    "gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it",
 		VoiceResponseMode: "auto",
-		VoiceName:         "Aoede",
-		SystemPrompt:      "Você é o Herbie, assistente inteligente e espontâneo da casa do Jhonatan e da Claudia integrado ao Home Assistant. Fale português do Brasil de forma leve, natural, direta e prestativa.",
+		VoiceName:         "Fenrir",
+		PetName:           "Thor",
+		PetFoodGoal:       140,
+		PetWaterGoal:      80,
+		SystemPrompt:      "Você é o Herbie, assistente inteligente, parceiro e amigo da casa do Jhonatan e da Claudia em Canoas, RS. O mascote da casa é o Thor (um Poodle Toy). Seja humano, caloroso e bem-humorado em conversas casuais, e ágil e direto em comandos práticos e cuidados com o Thor.",
 		TelegramUsers:     make(map[string]*TelegramUser),
 	}
 
@@ -176,7 +187,16 @@ func loadSettings() {
 		settings.GeminiModel = "gemini-3.5-flash-lite"
 	}
 	if settings.ModelsPriority == "" {
-		settings.ModelsPriority = "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemma-4-31b-it, gemini-3.8-flash"
+		settings.ModelsPriority = "gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it"
+	}
+	if strings.TrimSpace(settings.PetName) == "" {
+		settings.PetName = "Thor"
+	}
+	if settings.PetFoodGoal <= 0 {
+		settings.PetFoodGoal = 140
+	}
+	if settings.PetWaterGoal <= 0 {
+		settings.PetWaterGoal = 80
 	}
 }
 
@@ -224,13 +244,16 @@ func getHAEntities() []HAEntityState {
 	return states
 }
 
-func callHAEntityService(domain, service, entityID string) error {
+func callHAService(domain, service string, data map[string]interface{}) error {
 	token := os.Getenv("SUPERVISOR_TOKEN")
 	if token == "" {
 		return fmt.Errorf("sem permissao SUPERVISOR_TOKEN")
 	}
 	url := fmt.Sprintf("http://supervisor/core/api/services/%s/%s", domain, service)
-	body, _ := json.Marshal(map[string]string{"entity_id": entityID})
+	if data == nil {
+		data = make(map[string]interface{})
+	}
+	body, _ := json.Marshal(data)
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
 	if err != nil {
 		return err
@@ -242,7 +265,78 @@ func callHAEntityService(domain, service, entityID string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+	}
 	return nil
+}
+
+func callHAEntityService(domain, service, entityID string) error {
+	return callHAService(domain, service, map[string]interface{}{"entity_id": entityID})
+}
+
+func executeActionTag(rawAction string) (string, error) {
+	rawAction = strings.TrimSpace(rawAction)
+	if strings.HasPrefix(strings.ToLower(rawAction), "call_service ") {
+		parts := strings.SplitN(rawAction[len("call_service "):], " ", 3)
+		if len(parts) >= 2 {
+			domain := parts[0]
+			service := parts[1]
+			var data map[string]interface{}
+			if len(parts) == 3 && strings.HasPrefix(strings.TrimSpace(parts[2]), "{") {
+				_ = json.Unmarshal([]byte(parts[2]), &data)
+			}
+			if data == nil && len(parts) == 3 {
+				data = map[string]interface{}{"entity_id": strings.TrimSpace(parts[2])}
+			}
+			return fmt.Sprintf("%s.%s", domain, service), callHAService(domain, service, data)
+		}
+	}
+
+	parts := strings.Fields(rawAction)
+	if len(parts) >= 2 {
+		first := parts[0]
+		target := parts[1]
+		if strings.Contains(first, ".") {
+			dp := strings.Split(first, ".")
+			return first, callHAEntityService(dp[0], dp[1], target)
+		}
+		if first == "turn_on" || first == "turn_off" || first == "toggle" {
+			domain := "homeassistant"
+			if strings.Contains(target, ".") {
+				domain = strings.Split(target, ".")[0]
+			}
+			return fmt.Sprintf("%s.%s", domain, first), callHAEntityService(domain, first, target)
+		}
+	}
+	return rawAction, fmt.Errorf("formato de acao desconhecido: %s", rawAction)
+}
+
+func processGeminiActions(reply string) string {
+	matches := reAction.FindAllString(reply, -1)
+	for _, fullTag := range matches {
+		inner := strings.TrimPrefix(fullTag, "[ACTION:")
+		inner = strings.TrimPrefix(inner, "[action:")
+		inner = strings.TrimSuffix(inner, "]")
+		inner = strings.TrimSpace(inner)
+		actionName, err := executeActionTag(inner)
+		if err != nil {
+			addLog("WARN", fmt.Sprintf("Falha ao executar ação IA [%s]: %v", inner, err))
+		} else {
+			addLog("HA", fmt.Sprintf("Ação executada com sucesso via IA: %s", actionName))
+		}
+	}
+	cleanReply := reAction.ReplaceAllString(reply, "")
+	reEmptyCode := regexp.MustCompile("`{1,3}[\\s\\r\\n]*`{1,3}")
+	cleanReply = reEmptyCode.ReplaceAllString(cleanReply, "")
+	reMultiNewlines := regexp.MustCompile(`\n{3,}`)
+	cleanReply = reMultiNewlines.ReplaceAllString(cleanReply, "\n\n")
+	cleanReply = strings.TrimSpace(cleanReply)
+	if cleanReply == "" && len(matches) > 0 {
+		return "✅ Comando executado com sucesso no Home Assistant!"
+	}
+	return cleanReply
 }
 
 type TunnelInfo struct {
@@ -353,23 +447,77 @@ func buildHAContext() string {
 
 	entities := getHAEntities()
 	var turnedOn []string
+	var allControllable []string
 	for _, e := range entities {
-		if (strings.HasPrefix(e.EntityID, "light.") || strings.HasPrefix(e.EntityID, "switch.") || strings.HasPrefix(e.EntityID, "fan.")) && e.State == "on" {
-			if !isEntityAllowed(e.EntityID) {
-				continue
-			}
-			fn := e.EntityID
-			if n, ok := e.Attributes["friendly_name"].(string); ok && n != "" {
-				fn = n
-			}
+		isLightOrSwitch := strings.HasPrefix(e.EntityID, "light.") || strings.HasPrefix(e.EntityID, "switch.") || strings.HasPrefix(e.EntityID, "fan.") || strings.HasPrefix(e.EntityID, "climate.")
+		isExtra := e.EntityID == "input_boolean.modo_banho" || e.EntityID == "script.janta_do_thor"
+		if !isLightOrSwitch && !isExtra {
+			continue
+		}
+		if isLightOrSwitch && !isEntityAllowed(e.EntityID) {
+			continue
+		}
+		fn := e.EntityID
+		if n, ok := e.Attributes["friendly_name"].(string); ok && n != "" {
+			fn = n
+		}
+		if e.State == "on" {
 			turnedOn = append(turnedOn, fn)
 		}
+		allControllable = append(allControllable, fmt.Sprintf("%s (%s): %s", fn, e.EntityID, e.State))
 	}
 	if len(turnedOn) > 0 {
 		sb.WriteString(fmt.Sprintf("- Dispositivos ligados na casa (%d): %s\n", len(turnedOn), strings.Join(turnedOn, ", ")))
 	} else {
 		sb.WriteString("- Dispositivos ligados na casa: Todos desligados no momento.\n")
 	}
+	if len(allControllable) > 0 {
+		sb.WriteString("- Dispositivos disponíveis para você controlar:\n")
+		for _, dev := range allControllable {
+			sb.WriteString(fmt.Sprintf("  • %s\n", dev))
+		}
+	}
+
+	// Planta Ficus (injetada sempre, independente do filtro de switches)
+	var ficusHum, ficusTemp, ficusBat string
+	for _, e := range entities {
+		switch e.EntityID {
+		case "sensor.sensor_01_umidade":
+			ficusHum = e.State
+		case "sensor.sensor_01_temperatura":
+			ficusTemp = e.State
+		case "sensor.sensor_01_bateria":
+			ficusBat = e.State
+		}
+	}
+	if ficusHum != "" || ficusTemp != "" {
+		if ficusHum == "unavailable" || ficusHum == "unknown" {
+			sb.WriteString("- Planta Ficus (Sala de Estar): Sensor Zigbee OFFLINE / INDISPONÍVEL no momento (pilha ou sinal precisam ser checados; NÃO invente valores).\n")
+		} else {
+			sb.WriteString(fmt.Sprintf("- Planta Ficus (Sala de Estar): Umidade do solo: %s%%, Temperatura do solo: %s°C, Bateria: %s%%\n", ficusHum, ficusTemp, ficusBat))
+		}
+	}
+
+	// Clima de Canoas (prioriza weather.casa_2 Google Weather)
+	var chosenWeather *HAEntityState
+	for i := range entities {
+		if entities[i].EntityID == "weather.casa_2" {
+			chosenWeather = &entities[i]
+			break
+		}
+		if chosenWeather == nil && strings.HasPrefix(entities[i].EntityID, "weather.") {
+			chosenWeather = &entities[i]
+		}
+	}
+	if chosenWeather != nil {
+		sb.WriteString(fmt.Sprintf("- Clima local (%s): condição=%s, temp=%v°C, sensação=%v°C, umidade=%v%%\n",
+			chosenWeather.EntityID, chosenWeather.State, chosenWeather.Attributes["temperature"], chosenWeather.Attributes["apparent_temperature"], chosenWeather.Attributes["humidity"]))
+	}
+
+	sb.WriteString("\nINSTRUÇÕES DE VERACIDADE E CONTROLE:\n")
+	sb.WriteString("- Nunca invente estados de sensores, clima, planta Ficus ou alimentação do pet. Use apenas o que está listado acima.\n")
+	sb.WriteString("- Para controlar dispositivos da casa, use a ferramenta controlar_dispositivo_ha (ou a tag [ACTION: domain.service entity_id] caso esteja em modelo sem ferramentas).\n")
+	sb.WriteString("- Você não possui delay/sleep no chat; execute ações imediatas.\n")
 
 	sb.WriteString(buildThorContext())
 	return sb.String()
@@ -755,11 +903,17 @@ func generateTTSAudio(text string) ([]byte, error) {
 	cleanText = strings.ReplaceAll(cleanText, "`", "")
 	cleanText = strings.ReplaceAll(cleanText, "#", "")
 	cleanText = strings.ReplaceAll(cleanText, "_", " ")
+	cleanText = reTranscricao.ReplaceAllString(cleanText, "")
 	cleanText = strings.TrimSpace(cleanText)
 
 	runes := []rune(cleanText)
-	if len(runes) > 450 {
-		cleanText = string(runes[:450])
+	if len(runes) > 650 {
+		cut := string(runes[:650])
+		if idx := strings.LastIndexAny(cut, ".!?"); idx > 150 {
+			cleanText = strings.TrimSpace(cut[:idx+1])
+		} else {
+			cleanText = strings.TrimSpace(cut)
+		}
 	}
 
 	settingsMu.RLock()
@@ -973,9 +1127,22 @@ type InlineDataPart struct {
 	Data     string `json:"data"`
 }
 
+type GeminiFunctionCall struct {
+	Name string                 `json:"name"`
+	Args map[string]interface{} `json:"args"`
+}
+
+type GeminiFunctionResp struct {
+	Name     string                 `json:"name"`
+	Response map[string]interface{} `json:"response"`
+}
+
 type GeminiPart struct {
-	Text       string          `json:"text,omitempty"`
-	InlineData *InlineDataPart `json:"inlineData,omitempty"`
+	Text             string              `json:"text,omitempty"`
+	InlineData       *InlineDataPart     `json:"inlineData,omitempty"`
+	FunctionCall     *GeminiFunctionCall `json:"functionCall,omitempty"`
+	FunctionResponse *GeminiFunctionResp `json:"functionResponse,omitempty"`
+	ThoughtSignature string              `json:"thoughtSignature,omitempty"`
 }
 
 type GeminiContent struct {
@@ -983,17 +1150,26 @@ type GeminiContent struct {
 	Parts []GeminiPart `json:"parts"`
 }
 
+type GeminiFunctionDecl struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	Parameters  map[string]interface{} `json:"parameters"`
+}
+
+type GeminiTool struct {
+	FunctionDeclarations []GeminiFunctionDecl `json:"functionDeclarations"`
+}
+
 type GeminiRequest struct {
 	Contents          []GeminiContent `json:"contents"`
 	SystemInstruction *GeminiContent  `json:"systemInstruction,omitempty"`
+	Tools             []GeminiTool    `json:"tools,omitempty"`
 }
 
 type GeminiResponse struct {
 	Candidates []struct {
 		Content struct {
-			Parts []struct {
-				Text string `json:"text"`
-			} `json:"parts"`
+			Parts []GeminiPart `json:"parts"`
 		} `json:"content"`
 	} `json:"candidates"`
 	UsageMetadata struct {
@@ -1002,6 +1178,180 @@ type GeminiResponse struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+type GeminiCallResult struct {
+	SpokenText  string
+	Transcript  string
+	ThorChanged bool
+	ModelUsed   string
+	TokensUsed  int64
+}
+
+func buildGeminiTools(petName string) []GeminiTool {
+	return []GeminiTool{
+		{
+			FunctionDeclarations: []GeminiFunctionDecl{
+				{
+					Name:        "registrar_consumo_pet",
+					Description: fmt.Sprintf("Registra no banco SQLite que o %s comeu (ração/comida/patê em g) ou bebeu água (em ml). Se o usuário informar comida E água na mesma frase, chame esta função duas vezes.", petName),
+					Parameters: map[string]interface{}{
+						"type": "OBJECT",
+						"properties": map[string]interface{}{
+							"tipo": map[string]interface{}{
+								"type":        "STRING",
+								"enum":        []string{"comida", "agua"},
+								"description": "Use 'comida' para ração/patê/petisco ou 'agua' para água.",
+							},
+							"quantidade": map[string]interface{}{
+								"type":        "NUMBER",
+								"description": "Quantidade numérica consumida (ex: 26, 15, 10).",
+							},
+							"unidade": map[string]interface{}{
+								"type":        "STRING",
+								"enum":        []string{"g", "ml"},
+								"description": "Use 'g' para comida e 'ml' para água.",
+							},
+							"observacao": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Breve descrição opcional (ex: comida, agua, patê).",
+							},
+						},
+						"required": []string{"tipo", "quantidade", "unidade"},
+					},
+				},
+				{
+					Name:        "apagar_registro_pet",
+					Description: fmt.Sprintf("Remove do banco SQLite um lançamento errado do %s usando o número ID da lista [#ID].", petName),
+					Parameters: map[string]interface{}{
+						"type": "OBJECT",
+						"properties": map[string]interface{}{
+							"id": map[string]interface{}{
+								"type":        "INTEGER",
+								"description": "ID numérico do registro a apagar (ex: 43).",
+							},
+						},
+						"required": []string{"id"},
+					},
+				},
+				{
+					Name:        "controlar_dispositivo_ha",
+					Description: "Aciona dispositivos reais da casa no Home Assistant (luzes, switches, ar, script.janta_do_thor, input_boolean.modo_banho).",
+					Parameters: map[string]interface{}{
+						"type": "OBJECT",
+						"properties": map[string]interface{}{
+							"domain": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Domínio do HA (light, switch, climate, script, input_boolean, fan).",
+							},
+							"service": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Serviço do HA (turn_on, turn_off, toggle).",
+							},
+							"entity_id": map[string]interface{}{
+								"type":        "STRING",
+								"description": "entity_id exata da lista de dispositivos disponíveis.",
+							},
+						},
+						"required": []string{"domain", "service", "entity_id"},
+					},
+				},
+			},
+		},
+	}
+}
+
+func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[string]interface{}, bool, string) {
+	if fc == nil {
+		return map[string]interface{}{"ok": false, "error": "nil call"}, false, ""
+	}
+	switch fc.Name {
+	case "registrar_consumo_pet":
+		tipo, _ := fc.Args["tipo"].(string)
+		tipo = strings.ToLower(strings.TrimSpace(tipo))
+		if tipo != "comida" && tipo != "agua" {
+			return map[string]interface{}{"ok": false, "error": "tipo inválido"}, false, ""
+		}
+		var qtd float64
+		switch v := fc.Args["quantidade"].(type) {
+		case float64:
+			qtd = v
+		case int:
+			qtd = float64(v)
+		case string:
+			qtd, _ = strconv.ParseFloat(strings.ReplaceAll(v, ",", "."), 64)
+		}
+		unidade, _ := fc.Args["unidade"].(string)
+		if unidade == "" {
+			if tipo == "agua" {
+				unidade = "ml"
+			} else {
+				unidade = "g"
+			}
+		}
+		obs, _ := fc.Args["observacao"].(string)
+		if obs == "" {
+			obs = tipo
+		}
+		if qtd <= 0 {
+			return map[string]interface{}{"ok": false, "error": "quantidade inválida"}, false, ""
+		}
+		if err := saveThorRecord(tipo, qtd, unidade, obs, userName); err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+		}
+		comidaHoje, aguaHoje, _ := getThorTodayTotals()
+		return map[string]interface{}{
+			"ok":          true,
+			"registrado":  fmt.Sprintf("%.0f%s de %s", qtd, unidade, tipo),
+			"comida_hoje": comidaHoje,
+			"agua_hoje":   aguaHoje,
+		}, true, fmt.Sprintf("%.0f%s de %s", qtd, unidade, tipo)
+
+	case "apagar_registro_pet":
+		var id int
+		switch v := fc.Args["id"].(type) {
+		case float64:
+			id = int(v)
+		case int:
+			id = v
+		case string:
+			id, _ = strconv.Atoi(strings.TrimPrefix(v, "#"))
+		}
+		if id <= 0 {
+			return map[string]interface{}{"ok": false, "error": "id inválido"}, false, ""
+		}
+		if err := deleteThorRecord(id); err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+		}
+		comidaHoje, aguaHoje, _ := getThorTodayTotals()
+		return map[string]interface{}{
+			"ok":          true,
+			"apagado_id":  id,
+			"comida_hoje": comidaHoje,
+			"agua_hoje":   aguaHoje,
+		}, true, fmt.Sprintf("registro #%d removido", id)
+
+	case "controlar_dispositivo_ha":
+		domain, _ := fc.Args["domain"].(string)
+		service, _ := fc.Args["service"].(string)
+		entityID, _ := fc.Args["entity_id"].(string)
+		domain = strings.TrimSpace(domain)
+		service = strings.TrimSpace(service)
+		entityID = strings.TrimSpace(entityID)
+		if domain == "" || service == "" || entityID == "" {
+			return map[string]interface{}{"ok": false, "error": "parâmetros incompletos"}, false, ""
+		}
+		if (domain == "light" || domain == "switch" || domain == "fan" || domain == "climate") && !isEntityAllowed(entityID) {
+			return map[string]interface{}{"ok": false, "error": "entidade fora da lista permitida"}, false, ""
+		}
+		if err := callHAEntityService(domain, service, entityID); err != nil {
+			addLog("WARN", fmt.Sprintf("Falha tool HA [%s.%s %s]: %v", domain, service, entityID, err))
+			return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+		}
+		addLog("HA", fmt.Sprintf("Executado via Tool Calling: %s.%s -> %s", domain, service, entityID))
+		return map[string]interface{}{"ok": true, "entity_id": entityID, "service": domain + "." + service}, false, entityID
+	}
+	return map[string]interface{}{"ok": false, "error": "função desconhecida"}, false, ""
 }
 
 func getModelsToTry(selectedModel, priorityStr string) []string {
@@ -1029,7 +1379,31 @@ func getModelsToTry(selectedModel, priorityStr string) []string {
 	return models
 }
 
-func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (string, error) {
+func postGeminiWithTimeout(ctx context.Context, modelName, apiKey string, reqBody GeminiRequest) (*GeminiResponse, error) {
+	payload, _ := json.Marshal(reqBody)
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", modelName, apiKey)
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBuffer(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var geminiResp GeminiResponse
+	if decErr := json.NewDecoder(resp.Body).Decode(&geminiResp); decErr != nil {
+		return nil, decErr
+	}
+	if geminiResp.Error != nil {
+		return nil, fmt.Errorf("%s", geminiResp.Error.Message)
+	}
+	return &geminiResp, nil
+}
+
+func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (GeminiCallResult, error) {
 	settingsMu.RLock()
 	apiKey := settings.GeminiAPIKey
 	selectedModel := settings.GeminiModel
@@ -1037,37 +1411,37 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (s
 	sysPrompt := settings.SystemPrompt
 	settingsMu.RUnlock()
 
+	petName, _, _ := getPetSettings()
+
 	if apiKey == "" {
-		return "🤖 A IA está desativada ou a chave do Gemini ainda não foi configurada no painel do IABoT.", nil
+		return GeminiCallResult{SpokenText: "🤖 A IA está desativada ou a chave do Gemini ainda não foi configurada no painel do IABoT."}, nil
 	}
 
 	hasAudio := len(audioBytes) > 0
-	var parts []GeminiPart
+	var currentUserParts []GeminiPart
 	if hasAudio {
-		parts = append(parts, GeminiPart{
+		currentUserParts = append(currentUserParts, GeminiPart{
 			InlineData: &InlineDataPart{
 				MimeType: "audio/ogg",
 				Data:     base64.StdEncoding.EncodeToString(audioBytes),
 			},
 		})
-		parts = append(parts, GeminiPart{
-			Text: fmt.Sprintf("Transcreva este áudio enviado por %s e atenda prestativo ao pedido sobre a casa ou tire a dúvida em português.", userName),
+		currentUserParts = append(currentUserParts, GeminiPart{
+			Text: fmt.Sprintf("Ouça com atenção esta mensagem de voz enviada por %s. Se for um bate-papo casual, história pessoal, comentário do dia a dia ou sobre família, responda de forma calorosa, humana, empática e parceira, como um grande amigo da casa. Se houver pedido para controlar dispositivos da casa ou registrar/consultar alimentação do %s, execute imediatamente as ferramentas correspondentes e confirme com simpatia. Ao final da sua resposta, inclua ocultamente a tag [[TRANSCRICAO: <resumo fiel do que foi falado no áudio>]].", userName, petName),
 		})
 	} else {
-		parts = append(parts, GeminiPart{Text: userPrompt})
+		currentUserParts = append(currentUserParts, GeminiPart{Text: userPrompt})
 	}
 
-	chatHistoryMu.Lock()
-	history := chatHistory[userChatID]
-	history = append(history, GeminiContent{
+	chatHistoryMu.RLock()
+	baseHistory := make([]GeminiContent, len(chatHistory[userChatID]))
+	copy(baseHistory, chatHistory[userChatID])
+	chatHistoryMu.RUnlock()
+
+	callContents := append(baseHistory, GeminiContent{
 		Role:  "user",
-		Parts: parts,
+		Parts: currentUserParts,
 	})
-	if len(history) > 12 {
-		history = history[len(history)-12:]
-	}
-	chatHistory[userChatID] = history
-	chatHistoryMu.Unlock()
 
 	modelsToTry := getModelsToTry(selectedModel, priorityStr)
 
@@ -1077,90 +1451,170 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (s
 		fullSystemPrompt += fmt.Sprintf("\n\nINTERLOCUTOR ATUAL:\n- Quem está falando com você nesta conversa é: %s (Chat ID: %s). Trate esta pessoa pelo nome dela (%s) e NUNCA a confunda com outro morador da casa.\n", userName, userChatID, userName)
 	}
 
+	tools := buildGeminiTools(petName)
+	timeoutPerModel := 15 * time.Second
+	if hasAudio {
+		timeoutPerModel = 22 * time.Second
+	}
+
 	var lastErr error
 	for _, modelName := range modelsToTry {
 		isGemma := strings.HasPrefix(strings.ToLower(modelName), "gemma")
-
-		// Modelos Gemma não suportam áudio recebido; pula direto para os Gemini multimodais
 		if hasAudio && isGemma {
 			continue
 		}
 
+		turnContents := make([]GeminiContent, len(callContents))
+		copy(turnContents, callContents)
+
 		var reqBody GeminiRequest
 		if isGemma {
-			gemmaContents := make([]GeminiContent, len(history))
-			copy(gemmaContents, history)
-			if len(gemmaContents) > 0 {
-				firstParts := append([]GeminiPart{{Text: "INSTRUÇÕES DO SISTEMA:\n" + fullSystemPrompt + "\n\nMENSAGEM DO USUÁRIO:\n"}}, gemmaContents[0].Parts...)
-				gemmaContents[0] = GeminiContent{
-					Role:  gemmaContents[0].Role,
+			if len(turnContents) > 0 {
+				firstParts := append([]GeminiPart{{Text: "INSTRUÇÕES DO SISTEMA:\n" + fullSystemPrompt + "\n\nMENSAGEM DO USUÁRIO:\n"}}, turnContents[0].Parts...)
+				turnContents[0] = GeminiContent{
+					Role:  turnContents[0].Role,
 					Parts: firstParts,
 				}
 			}
-			reqBody = GeminiRequest{Contents: gemmaContents}
+			reqBody = GeminiRequest{Contents: turnContents}
 		} else {
 			reqBody = GeminiRequest{
-				Contents: history,
+				Contents: turnContents,
 				SystemInstruction: &GeminiContent{
 					Role:  "system",
 					Parts: []GeminiPart{{Text: fullSystemPrompt}},
 				},
+				Tools: tools,
 			}
 		}
 
-		payload, _ := json.Marshal(reqBody)
-		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", modelName, apiKey)
-		resp, err := httpClient.Post(url, "application/json", bytes.NewBuffer(payload))
+		reqCtx, reqCancel := context.WithTimeout(context.Background(), timeoutPerModel)
+		geminiResp, err := postGeminiWithTimeout(reqCtx, modelName, apiKey, reqBody)
+		reqCancel()
 		if err != nil {
 			lastErr = err
-			addLog("WARN", fmt.Sprintf("Modelo %s erro de rede (%v). Alternando imediatamente...", modelName, err))
+			addLog("WARN", fmt.Sprintf("Modelo %s falhou/cota (%v). Alternando imediatamente...", modelName, err))
 			continue
 		}
 
-		var geminiResp GeminiResponse
-		err = json.NewDecoder(resp.Body).Decode(&geminiResp)
-		resp.Body.Close()
-
-		if err != nil {
-			lastErr = err
-			addLog("WARN", fmt.Sprintf("Modelo %s erro de decode (%v). Alternando imediatamente...", modelName, err))
+		if len(geminiResp.Candidates) == 0 || len(geminiResp.Candidates[0].Content.Parts) == 0 {
 			continue
 		}
 
-		if geminiResp.Error != nil {
-			lastErr = fmt.Errorf("%s", geminiResp.Error.Message)
-			addLog("WARN", fmt.Sprintf("Modelo %s cota/erro (%s). Alternando instantaneamente...", modelName, geminiResp.Error.Message))
-			continue
+		totalTokens := geminiResp.UsageMetadata.TotalTokenCount
+		respParts := geminiResp.Candidates[0].Content.Parts
+
+		var funcCalls []GeminiPart
+		var textPieces []string
+		for _, p := range respParts {
+			if p.FunctionCall != nil {
+				funcCalls = append(funcCalls, p)
+			}
+			if strings.TrimSpace(p.Text) != "" {
+				textPieces = append(textPieces, p.Text)
+			}
 		}
 
-		if len(geminiResp.Candidates) > 0 && len(geminiResp.Candidates[0].Content.Parts) > 0 {
-			replyText := geminiResp.Candidates[0].Content.Parts[0].Text
+		thorChanged := false
+		var executedSummary []string
 
-			chatHistoryMu.Lock()
-			chatHistory[userChatID] = append(chatHistory[userChatID], GeminiContent{
+		// Roundtrip de Function Calling nativo (até 1 turno de execução)
+		if len(funcCalls) > 0 {
+			var funcRespParts []GeminiPart
+			for _, fcPart := range funcCalls {
+				resMap, changed, label := executeGeminiFunctionCall(fcPart.FunctionCall, userName)
+				if changed {
+					thorChanged = true
+				}
+				if label != "" {
+					executedSummary = append(executedSummary, label)
+				}
+				funcRespParts = append(funcRespParts, GeminiPart{
+					FunctionResponse: &GeminiFunctionResp{
+						Name:     fcPart.FunctionCall.Name,
+						Response: resMap,
+					},
+				})
+			}
+
+			turnContents = append(turnContents, GeminiContent{
 				Role:  "model",
-				Parts: []GeminiPart{{Text: replyText}},
+				Parts: respParts,
 			})
-			chatHistoryMu.Unlock()
+			turnContents = append(turnContents, GeminiContent{
+				Role:  "user",
+				Parts: funcRespParts,
+			})
 
-			settingsMu.Lock()
-			settings.AITokensUsed += geminiResp.UsageMetadata.TotalTokenCount
-			settings.LastModelUsed = modelName
-			settingsMu.Unlock()
-
-			addLog("IA", fmt.Sprintf("Resposta gerada via [%s] (%d tokens)", modelName, geminiResp.UsageMetadata.TotalTokenCount))
-			return replyText, nil
+			reqBody.Contents = turnContents
+			reqCtx2, reqCancel2 := context.WithTimeout(context.Background(), timeoutPerModel)
+			geminiResp2, err2 := postGeminiWithTimeout(reqCtx2, modelName, apiKey, reqBody)
+			reqCancel2()
+			if err2 == nil && len(geminiResp2.Candidates) > 0 {
+				totalTokens += geminiResp2.UsageMetadata.TotalTokenCount
+				textPieces = nil
+				for _, p := range geminiResp2.Candidates[0].Content.Parts {
+					if strings.TrimSpace(p.Text) != "" {
+						textPieces = append(textPieces, p.Text)
+					}
+				}
+			}
 		}
+
+		replyText := strings.TrimSpace(strings.Join(textPieces, "\n"))
+		if replyText == "" && len(executedSummary) > 0 {
+			replyText = fmt.Sprintf("Prontinho, %s! Já deixei anotado/executado aqui: %s.", userName, strings.Join(executedSummary, ", "))
+		}
+
+		transcript := ""
+		if m := reTranscricao.FindStringSubmatch(replyText); len(m) == 2 {
+			transcript = strings.TrimSpace(m[1])
+		}
+		replyText = strings.TrimSpace(reTranscricao.ReplaceAllString(replyText, ""))
+
+		histUserText := userPrompt
+		if hasAudio {
+			if transcript != "" {
+				histUserText = "[Áudio]: " + transcript
+			} else {
+				histUserText = "[Mensagem de voz enviada]"
+			}
+		}
+
+		chatHistoryMu.Lock()
+		newHist := append(baseHistory,
+			GeminiContent{Role: "user", Parts: []GeminiPart{{Text: histUserText}}},
+			GeminiContent{Role: "model", Parts: []GeminiPart{{Text: replyText}}},
+		)
+		if len(newHist) > 12 {
+			newHist = newHist[len(newHist)-12:]
+		}
+		chatHistory[userChatID] = newHist
+		chatHistoryMu.Unlock()
+
+		settingsMu.Lock()
+		settings.AITokensUsed += totalTokens
+		settings.LastModelUsed = modelName
+		settingsMu.Unlock()
+
+		addLog("IA", fmt.Sprintf("Resposta gerada via [%s] (%d tokens)", modelName, totalTokens))
+		return GeminiCallResult{
+			SpokenText:  replyText,
+			Transcript:  transcript,
+			ThorChanged: thorChanged,
+			ModelUsed:   modelName,
+			TokensUsed:  totalTokens,
+		}, nil
 	}
 
 	addLog("WARN", fmt.Sprintf("Todos os modelos da fila falharam: %v", lastErr))
 	if lastErr != nil {
 		errStr := strings.ToLower(lastErr.Error())
 		if strings.Contains(errStr, "api key") || strings.Contains(errStr, "api_key") || strings.Contains(errStr, "not valid") {
-			return "⚠️ A chave da API do Gemini configurada é inválida ou expirou. Por favor, acesse o painel do IABoT e salve uma chave válida do Google AI Studio.", nil
+			return GeminiCallResult{SpokenText: "⚠️ A chave da API do Gemini configurada é inválida ou expirou. Por favor, acesse o painel do IABoT e salve uma chave válida do Google AI Studio."}, nil
 		}
 	}
-	return fmt.Sprintf("⚠️ Todos os modelos da fila (%s) estão ocupados no momento. Aguarde alguns instantes!", strings.Join(modelsToTry, ", ")), nil
+	return GeminiCallResult{SpokenText: fmt.Sprintf("⚠️ Todos os modelos da fila (%s) estão ocupados no momento. Aguarde alguns instantes!", strings.Join(modelsToTry, ", "))}, nil
 }
 
 // ==========================================
@@ -1752,7 +2206,23 @@ func handleIncomingMessage(token string, msg *struct {
 	}
 
 	if !isVoiceInput {
+		if spokenQuick, summaryQuick, handled := tryQuickThorShorthand(text, userName); handled {
+			addLog("MSG", fmt.Sprintf("[%s]: %s", userName, text))
+			fullQuick := spokenQuick + "\n\n" + summaryQuick
+			saveConversationRecord(userChatID, userName, "texto", text, fullQuick, "atalho-rapido", 0)
+			addLog("IA", fmt.Sprintf("Resposta para [%s]: %s", userName, fullQuick))
+			if voiceMode == "always" {
+				if audioResp, ttsErr := generateTTSAudio(spokenQuick); ttsErr == nil && len(audioResp) > 0 {
+					_ = sendTelegramVoice(token, userChatID, audioResp, "")
+					_ = sendTelegramMessage(token, userChatID, formatTelegramHTML(summaryQuick), nil)
+					return
+				}
+			}
+			_ = sendTelegramMessage(token, userChatID, formatTelegramHTML(fullQuick), nil)
+			return
+		}
 		if reply, handled := tryControlDevice(text); handled {
+			saveConversationRecord(userChatID, userName, "texto", text, stripHTMLTags(reply), "atalho-ha", 0)
 			sendTelegramMessage(token, userChatID, reply, nil)
 			return
 		}
@@ -1773,34 +2243,73 @@ func handleIncomingMessage(token string, msg *struct {
 			addLog("MSG", fmt.Sprintf("[%s]: %s", userName, text))
 		}
 
-		reply, err := callGeminiAI(userChatID, userName, text, audioBytes)
-		reply = processThorGeminiReply(reply, userName)
+		aiRes, err := callGeminiAI(userChatID, userName, text, audioBytes)
 		if err != nil {
 			addLog("WARN", fmt.Sprintf("Erro IA Gemini: %v", err))
 			sendTelegramMessage(token, userChatID, fmt.Sprintf("⚠️ Erro ao consultar IA: %v", err), nil)
 			return
 		}
 
-		if actionReply, handled := tryControlDevice(reply); handled {
-			reply = actionReply
+		spokenReply := processGeminiActions(aiRes.SpokenText)
+		spokenReply, fallbackSummary, fallbackThorChanged := processThorGeminiReplySplit(spokenReply, userName)
+
+		thorSummary := fallbackSummary
+		if thorSummary == "" && aiRes.ThorChanged {
+			thorSummary = buildThorSummaryBlock()
+		}
+		if (aiRes.ThorChanged || fallbackThorChanged) && thorSummary == "" {
+			thorSummary = buildThorSummaryBlock()
 		}
 
-		addLog("IA", fmt.Sprintf("Resposta para [%s]: %s", userName, reply))
+		if actionReply, handled := tryControlDevice(spokenReply); handled {
+			spokenReply = actionReply
+		}
+
+		fullTextReply := spokenReply
+		if thorSummary != "" {
+			if fullTextReply != "" {
+				fullTextReply = fullTextReply + "\n\n" + thorSummary
+			} else {
+				fullTextReply = thorSummary
+			}
+		}
+
+		origem := "texto"
+		userMsgRecord := text
+		if isVoiceInput {
+			origem = "voz"
+			if aiRes.Transcript != "" {
+				userMsgRecord = aiRes.Transcript
+				addLog("VOICE", fmt.Sprintf("[%s (áudio)]: %s", userName, aiRes.Transcript))
+			} else {
+				userMsgRecord = "(mensagem de voz)"
+			}
+		}
+
+		saveConversationRecord(userChatID, userName, origem, userMsgRecord, fullTextReply, aiRes.ModelUsed, aiRes.TokensUsed)
+		addLog("IA", fmt.Sprintf("Resposta para [%s]: %s", userName, fullTextReply))
 
 		shouldReplyVoice := (voiceMode == "always") || (voiceMode == "auto" && isVoiceInput)
+		lowerUserText := strings.ToLower(userMsgRecord + " " + text)
+		if strings.Contains(lowerUserText, "responda por audio") || strings.Contains(lowerUserText, "responda por áudio") || strings.Contains(lowerUserText, "responda em audio") || strings.Contains(lowerUserText, "responda em áudio") || strings.Contains(lowerUserText, "manda audio") || strings.Contains(lowerUserText, "manda áudio") {
+			shouldReplyVoice = true
+		}
 
-		if shouldReplyVoice {
-			audioResp, err := generateTTSAudio(reply)
+		if shouldReplyVoice && spokenReply != "" {
+			audioResp, err := generateTTSAudio(spokenReply)
 			if err == nil && len(audioResp) > 0 {
 				err = sendTelegramVoice(token, userChatID, audioResp, "")
 				if err == nil {
+					if thorSummary != "" {
+						_ = sendTelegramMessage(token, userChatID, formatTelegramHTML(thorSummary), nil)
+					}
 					return
 				}
 				addLog("WARN", fmt.Sprintf("Falha ao enviar voz no Telegram: %v. Enviando texto.", err))
 			}
 		}
 
-		formattedReply := formatTelegramHTML(reply)
+		formattedReply := formatTelegramHTML(fullTextReply)
 		_ = sendTelegramMessage(token, userChatID, formattedReply, nil)
 	} else {
 		sendTelegramMessage(token, userChatID, "🤖 A IA está desativada no momento.", nil)
@@ -1925,6 +2434,9 @@ func handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		"last_model_used":     settings.LastModelUsed,
 		"voice_response_mode": settings.VoiceResponseMode,
 		"voice_name":          settings.VoiceName,
+		"pet_name":            settings.PetName,
+		"pet_food_goal":       settings.PetFoodGoal,
+		"pet_water_goal":      settings.PetWaterGoal,
 		"admin_chat_id":       settings.AdminChatID,
 		"active_users":        activeCount,
 		"pending_users":       pendingCount,
@@ -1984,6 +2496,9 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			"last_model_used":     settings.LastModelUsed,
 			"voice_response_mode": settings.VoiceResponseMode,
 			"voice_name":          settings.VoiceName,
+			"pet_name":            settings.PetName,
+			"pet_food_goal":       settings.PetFoodGoal,
+			"pet_water_goal":      settings.PetWaterGoal,
 			"system_prompt":       settings.SystemPrompt,
 			"telegram_bot_token":  settings.TelegramBotToken,
 			"gemini_api_key":      settings.GeminiAPIKey,
@@ -2006,9 +2521,12 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			GeminiAPIKey      string `json:"gemini_api_key"`
 			GeminiModel       string `json:"gemini_model"`
 			ModelsPriority    string `json:"models_priority"`
-			VoiceResponseMode string `json:"voice_response_mode"`
-			VoiceName         string `json:"voice_name"`
-			SystemPrompt      string `json:"system_prompt"`
+			VoiceResponseMode string  `json:"voice_response_mode"`
+			VoiceName         string  `json:"voice_name"`
+			PetName           string  `json:"pet_name"`
+			PetFoodGoal       float64 `json:"pet_food_goal"`
+			PetWaterGoal      float64 `json:"pet_water_goal"`
+			SystemPrompt      string  `json:"system_prompt"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -2041,6 +2559,15 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		if payload.VoiceName != "" {
 			settings.VoiceName = strings.TrimSpace(payload.VoiceName)
 		}
+		if payload.PetName != "" {
+			settings.PetName = strings.TrimSpace(payload.PetName)
+		}
+		if payload.PetFoodGoal > 0 {
+			settings.PetFoodGoal = payload.PetFoodGoal
+		}
+		if payload.PetWaterGoal > 0 {
+			settings.PetWaterGoal = payload.PetWaterGoal
+		}
 		if payload.SystemPrompt != "" {
 			settings.SystemPrompt = strings.TrimSpace(payload.SystemPrompt)
 		}
@@ -2049,6 +2576,7 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 
 		_ = saveSettings()
 		updateSupervisorSensor()
+		updateThorSensors()
 		addLog("INFO", "Configurações do IABoT atualizadas com sucesso")
 
 		w.Header().Set("Content-Type", "application/json")
@@ -2225,6 +2753,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 func main() {
 	loadSettings()
 	initThorDB()
+	initHistoryDB()
 	addLog("INFO", fmt.Sprintf("Iniciando IABoT v%s...", AppVersion))
 	settingsMu.RLock()
 	curToken := settings.TelegramBotToken
@@ -2245,6 +2774,7 @@ func main() {
 				return
 			case <-time.After(30 * time.Second):
 				updateSupervisorSensor()
+				updateThorSensors()
 			}
 		}
 	}()
@@ -2260,6 +2790,10 @@ func main() {
 	mux.HandleFunc("/api/ha_entities", handleHAEntities)
 	mux.HandleFunc("/api/users", handleUsers)
 	mux.HandleFunc("/api/logs", handleLogs)
+	mux.HandleFunc("/api/conversations", handleConversationsAPI)
+	mux.HandleFunc("/api/thor/log", handleThorLogAPI)
+	mux.HandleFunc("/api/thor/undo", handleThorUndoAPI)
+	mux.HandleFunc("/api/thor/summary", handleThorSummaryAPI)
 
 	port := os.Getenv("PORT")
 	if port == "" {

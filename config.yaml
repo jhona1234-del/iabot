@@ -1,6 +1,6 @@
 name: "IABoT"
-description: "Assistente IA Autônomo com Telegram Bot, Gemini AI (3.5-flash-lite / 3.1-flash-lite / 3.6-flash), controle de dispositivos e notificações"
-version: "1.6.1"
+description: "Assistente IA Autônomo (Herbie) com Telegram, Voz Gemini TTS, Controle HA, Cuidado Pet SQLite e Histórico de Conversas"
+version: "1.6.2"
 slug: "iabot"
 init: false
 arch:
@@ -9,7 +9,7 @@ arch:
   - armhf
   - armv7
   - i386
-url: "https://github.com/jhona1234-del/HA-P2P-Tunnel"
+url: "https://github.com/jhona1234-del/iabot"
 maintainer: "Jhonatan Garcia (jhona1234)"
 host_network: true
 ingress: true
