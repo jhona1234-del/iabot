@@ -211,12 +211,20 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Content-Length", "1073741824")
 		w.Header().Set("Accept-Ranges", "none")
 		w.Header().Set("icy-name", "Radio MDZ-16")
 		w.Header().Set("icy-br", "128")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		return
+	}
+
+	if r.Method == http.MethodGet {
+		if rng := strings.TrimSpace(r.Header.Get("Range")); rng != "" && rng != "bytes=0-" {
+			http.Error(w, "Range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -253,7 +261,6 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		"-ar", "44100",
 		"-ac", "2",
 		"-write_xing", "0",
-		"-id3v2_version", "0",
 		"-f", "mp3",
 		"pipe:1",
 	)
@@ -278,9 +285,9 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		_ = cmd.Wait()
 	}()
 
-	firstBuf := make([]byte, 8192)
-	firstN, firstErr := stdout.Read(firstBuf)
-	if firstN <= 0 {
+	prebuf := make([]byte, 32768)
+	firstN, firstErr := io.ReadFull(stdout, prebuf)
+	if firstN <= 0 || (firstErr != nil && firstErr != io.ErrUnexpectedEOF && firstErr != io.EOF) {
 		msg := strings.TrimSpace(errBuf.String())
 		if msg == "" && firstErr != nil {
 			msg = firstErr.Error()
@@ -302,8 +309,10 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	header := "HTTP/1.0 200 OK\r\n" +
+	header := "HTTP/1.1 200 OK\r\n" +
 		"Content-Type: audio/mpeg\r\n" +
+		"Content-Length: 1073741824\r\n" +
+		"Accept-Ranges: none\r\n" +
 		"icy-name: Radio MDZ-16\r\n" +
 		"icy-br: 128\r\n" +
 		"Cache-Control: no-cache\r\n" +
@@ -311,31 +320,39 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	if _, err := bufrw.WriteString(header); err != nil {
 		return
 	}
-	if _, err := bufrw.Write(firstBuf[:firstN]); err != nil {
+	if _, err := bufrw.Write(prebuf[:firstN]); err != nil {
 		return
 	}
 	if err := bufrw.Flush(); err != nil {
 		return
 	}
 
+	totalSent := int64(firstN)
+	var streamErr error
 	buf := make([]byte, 8192)
 	for {
 		if ctx.Err() != nil {
+			streamErr = ctx.Err()
 			break
 		}
 		n, readErr := stdout.Read(buf)
 		if n > 0 {
-			if _, writeErr := conn.Write(buf[:n]); writeErr != nil {
+			nw, writeErr := conn.Write(buf[:n])
+			totalSent += int64(nw)
+			if writeErr != nil {
+				streamErr = writeErr
 				break
 			}
 		}
 		if readErr != nil {
+			streamErr = readErr
 			if readErr != io.EOF && ctx.Err() == nil && errBuf.Len() > 0 {
 				addLog("WARN", fmt.Sprintf("Proxy rádio MDZ-16 encerrado: %s", strings.TrimSpace(errBuf.String())))
 			}
 			break
 		}
 	}
+	addLog("INFO", fmt.Sprintf("MDZ-16 radio stream encerrado após %d bytes (err=%v)", totalSent, streamErr))
 }
 
 func handleMDZ16PlayRadio(w http.ResponseWriter, r *http.Request) {
@@ -365,6 +382,7 @@ func handleMDZ16Stop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	_, _ = io.Copy(io.Discard, r.Body)
 	if err := stopRadioOnMDZ16(); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
