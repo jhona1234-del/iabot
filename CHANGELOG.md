@@ -1,3 +1,23 @@
+## 1.6.9
+- Rádio contínua na Caixa Xiaomi (MDZ-16): resposta `HTTP 200 OK` com `Accept-Ranges: none` (sem `Content-Length` artificial e sem `icy-*`), eliminando o seek do LibVLC aos 4s e mantendo a rádio tocando sem cortes
+- Correção do corte e chiado no final dos áudios de voz (TTS do Herbie): substituído o corte abrupto por limpeza de ruído apenas na cauda + fade-out suave de 40ms + 250ms de silêncio final no Opus
+- Changelog atualizado com o histórico completo das versões recentes para exibição nas atualizações do Home Assistant
+
+## 1.6.8
+- Remoção de cabeçalhos `icy-*` no proxy `/api/mdz16/radio.mp3` para compatibilidade com `libavformat_plugin.so` da Caixa Xiaomi (MDZ-16)
+- Correção do endpoint `/api/mdz16/stop` quando o player DLNA já estava ocioso (fallback seguro para `shell_command.mdz16_comando`)
+
+## 1.6.5
+- Streaming DLNA nativo para a Caixa Xiaomi (MDZ-16) em MP3 (`libmp3lame`) via `media_player.caixa_xiaomi`
+- Áudio de resposta do Herbie (`/api/mdz16/tts.mp3` e `/api/mdz16/ask`) 100% em RAM, sem gravar arquivos em disco
+- Pre-buffer de 32 KB no proxy de rádio e proxy HTTPS/TLS transparente para rádios Triton (como CC247)
+
+## 1.6.4
+- Integração inicial da Caixa Xiaomi (MDZ-16) com endpoints REST (`/api/mdz16/radio`, `/api/mdz16/play_radio`, `/api/mdz16/stop`, `/api/mdz16/ask`) e ferramenta `caixa_xiaomi_mdz16` para controle por voz/chat pelo Herbie
+
+## 1.6.3
+- Ajustes no cuidado do Thor: resumo da janela correta à noite, comida/água unificados e alertas proativos antes de dormir
+
 ## 1.6.2
 - Restaurada personalidade humana, calorosa e parceira do Herbie (em áudio e texto) com histórico persistente em SQLite (`/config/iabot_history.db`) e aba Conversas no painel
 - Function Calling nativo do Gemini para controle do HA e registros/exclusões do pet sem esquecimento de tags

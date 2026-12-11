@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.6.8"
+	AppVersion       = "1.6.9"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -985,16 +985,22 @@ func generateTTSAudio(text string) ([]byte, error) {
 							pcmBytes = pcmBytes[:len(pcmBytes)-1]
 						}
 						wavBytes := pcmToWav(pcmBytes, 24000, 1, 16)
-						// Reamostra para 48kHz (frequência nativa do Opus) e remove ruído residual no final
-						cmd := exec.Command("ffmpeg", "-y", "-f", "wav", "-i", "pipe:0", "-af", "aresample=48000,silenceremove=stop_periods=-1:stop_duration=0.05:stop_threshold=-45dB", "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1")
+						// Reamostra para 48kHz (Opus nativo), remove apenas ruído residual do final com fade-out suave de 40ms e adiciona 250ms de silêncio final (evita corte/chiado no Telegram e DLNA)
+						cmd := exec.Command(
+							"ffmpeg", "-y", "-f", "wav", "-i", "pipe:0",
+							"-af", "aresample=48000,highpass=f=50,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-46dB,afade=t=in:st=0:d=0.04,areverse,apad=pad_dur=0.25",
+							"-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1",
+						)
 						cmd.Stdin = bytes.NewReader(wavBytes)
 						var oggOut bytes.Buffer
+						var ffErrBuf bytes.Buffer
 						cmd.Stdout = &oggOut
+						cmd.Stderr = &ffErrBuf
 						if ffErr := cmd.Run(); ffErr == nil && oggOut.Len() > 0 {
 							addLog("VOICE", fmt.Sprintf("Áudio gerado via [%s] (voz: %s)", ttsModel, voiceName))
 							return oggOut.Bytes(), nil
 						}
-						addLog("WARN", "ffmpeg não disponível no container; usando fallback de voz.")
+						addLog("WARN", fmt.Sprintf("Falha no ffmpeg TTS (%s); usando fallback de voz.", strings.TrimSpace(ffErrBuf.String())))
 						break
 					}
 				}

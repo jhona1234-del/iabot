@@ -216,8 +216,7 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "audio/mpeg")
-		w.Header().Set("Content-Length", "1073741824")
-		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Accept-Ranges", "none")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		return
@@ -312,23 +311,11 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	var header string
-	if strings.TrimSpace(r.Header.Get("Range")) == "bytes=0-" {
-		header = "HTTP/1.1 206 Partial Content\r\n" +
-			"Content-Type: audio/mpeg\r\n" +
-			"Accept-Ranges: bytes\r\n" +
-			"Content-Range: bytes 0-1073741823/1073741824\r\n" +
-			"Content-Length: 1073741824\r\n" +
-			"Cache-Control: no-store\r\n" +
-			"Connection: close\r\n\r\n"
-	} else {
-		header = "HTTP/1.1 200 OK\r\n" +
-			"Content-Type: audio/mpeg\r\n" +
-			"Accept-Ranges: bytes\r\n" +
-			"Content-Length: 1073741824\r\n" +
-			"Cache-Control: no-store\r\n" +
-			"Connection: close\r\n\r\n"
-	}
+	header := "HTTP/1.1 200 OK\r\n" +
+		"Content-Type: audio/mpeg\r\n" +
+		"Accept-Ranges: none\r\n" +
+		"Cache-Control: no-store\r\n" +
+		"Connection: close\r\n\r\n"
 	if _, err := bufrw.WriteString(header); err != nil {
 		return
 	}
