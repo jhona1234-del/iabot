@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.6.4"
+	AppVersion       = "1.6.5"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -1408,7 +1408,7 @@ func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[str
 			} else if vInt > 100 {
 				vInt = 100
 			}
-			if err := callHAService("shell_command", "mdz16_volume", map[string]interface{}{"volume": vInt}); err != nil {
+			if err := callHAService("media_player", "volume_set", map[string]interface{}{"entity_id": mdz16MediaPlayerEntity, "volume_level": float64(vInt) / 100.0}); err != nil {
 				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
 			}
 			return map[string]interface{}{"ok": true, "acao": "volume", "volume": vInt}, false, fmt.Sprintf("MDZ-16 volume %d%%", vInt)
@@ -2860,9 +2860,11 @@ func main() {
 	mux.HandleFunc("/api/thor/undo", handleThorUndoAPI)
 	mux.HandleFunc("/api/thor/summary", handleThorSummaryAPI)
 	mux.HandleFunc("/api/mdz16/radio", handleMDZ16RadioStream)
+	mux.HandleFunc("/api/mdz16/radio.mp3", handleMDZ16RadioStream)
 	mux.HandleFunc("/api/mdz16/play_radio", handleMDZ16PlayRadio)
 	mux.HandleFunc("/api/mdz16/stop", handleMDZ16Stop)
 	mux.HandleFunc("/api/mdz16/tts.wav", handleMDZ16TTSWav)
+	mux.HandleFunc("/api/mdz16/tts.mp3", handleMDZ16TTSMp3)
 	mux.HandleFunc("/api/mdz16/ask", handleMDZ16Ask)
 
 	port := os.Getenv("PORT")

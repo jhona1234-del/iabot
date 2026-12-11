@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-const haLocalBaseURL = "http://192.168.100.10:8099"
+const (
+	haLocalBaseURL         = "http://192.168.100.10:8099"
+	mdz16MediaPlayerEntity = "media_player.caixa_xiaomi"
+)
 
 var (
 	mdz16Mu            sync.Mutex
@@ -21,7 +24,35 @@ var (
 	mdz16RadioCancel   context.CancelFunc
 	mdz16RadioStreamID uint64
 	mdz16TTSWav        []byte
+	mdz16TTSMp3        []byte
 )
+
+func convertAudioToMDZ16Mp3(audioBytes []byte) ([]byte, error) {
+	if len(audioBytes) == 0 {
+		return nil, fmt.Errorf("áudio vazio")
+	}
+	cmd := exec.Command(
+		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0",
+		"-af", "adelay=400|400,apad=pad_dur=0.4,aresample=44100",
+		"-ac", "2",
+		"-acodec", "libmp3lame",
+		"-b:a", "128k",
+		"-f", "mp3",
+		"pipe:1",
+	)
+	cmd.Stdin = bytes.NewReader(audioBytes)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg mp3: %v (%s)", err, strings.TrimSpace(errBuf.String()))
+	}
+	if out.Len() == 0 {
+		return nil, fmt.Errorf("ffmpeg gerou mp3 vazio")
+	}
+	return out.Bytes(), nil
+}
 
 func convertAudioToMDZ16Wav(audioBytes []byte) ([]byte, error) {
 	if len(audioBytes) == 0 {
@@ -85,20 +116,32 @@ func speakTextOnMDZ16(text string) (int, error) {
 		return 0, fmt.Errorf("erro TTS: %w", err)
 	}
 
-	wavBytes, err := convertAudioToMDZ16Wav(rawAudio)
+	mp3Bytes, err := convertAudioToMDZ16Mp3(rawAudio)
 	if err != nil {
 		return 0, err
 	}
 
 	mdz16Mu.Lock()
-	mdz16TTSWav = wavBytes
+	if mdz16RadioCancel != nil {
+		mdz16RadioCancel()
+		mdz16RadioCancel = nil
+	}
+	mdz16TTSMp3 = mp3Bytes
 	mdz16Mu.Unlock()
 
-	ttsURL := fmt.Sprintf("%s/api/mdz16/tts.wav?t=%d", haLocalBaseURL, time.Now().UnixMilli())
-	if err := callHAService("shell_command", "mdz16_tocar_wav_url", map[string]interface{}{"url": ttsURL}); err != nil {
-		return len(wavBytes), fmt.Errorf("falha ao tocar WAV na MDZ-16: %w", err)
+	ttsURL := fmt.Sprintf("%s/api/mdz16/tts.mp3?t=%d", haLocalBaseURL, time.Now().UnixMilli())
+	err = callHAService("media_player", "play_media", map[string]interface{}{
+		"entity_id":          mdz16MediaPlayerEntity,
+		"media_content_id":   ttsURL,
+		"media_content_type": "music",
+		"extra": map[string]interface{}{
+			"title": "Herbie",
+		},
+	})
+	if err != nil {
+		return len(mp3Bytes), fmt.Errorf("falha ao tocar TTS via DLNA na MDZ-16: %w", err)
 	}
-	return len(wavBytes), nil
+	return len(mp3Bytes), nil
 }
 
 func startRadioOnMDZ16(targetURL string) error {
@@ -115,11 +158,19 @@ func startRadioOnMDZ16(targetURL string) error {
 	mdz16RadioURL = targetURL
 	mdz16Mu.Unlock()
 
-	proxyURL := fmt.Sprintf("%s/api/mdz16/radio?t=%d", haLocalBaseURL, time.Now().UnixMilli())
-	if err := callHAService("shell_command", "mdz16_tocar_url", map[string]interface{}{"url": proxyURL}); err != nil {
-		return fmt.Errorf("falha ao iniciar rádio na MDZ-16: %w", err)
+	proxyURL := fmt.Sprintf("%s/api/mdz16/radio.mp3?t=%d", haLocalBaseURL, time.Now().UnixMilli())
+	err := callHAService("media_player", "play_media", map[string]interface{}{
+		"entity_id":          mdz16MediaPlayerEntity,
+		"media_content_id":   proxyURL,
+		"media_content_type": "music",
+		"extra": map[string]interface{}{
+			"title": "Rádio Web",
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("falha ao iniciar rádio via DLNA na MDZ-16: %w", err)
 	}
-	addLog("HA", fmt.Sprintf("MDZ-16 tocando rádio via proxy: %s", targetURL))
+	addLog("HA", fmt.Sprintf("MDZ-16 (DLNA) tocando rádio via proxy: %s", targetURL))
 	return nil
 }
 
@@ -131,10 +182,10 @@ func stopRadioOnMDZ16() error {
 	}
 	mdz16Mu.Unlock()
 
-	if err := callHAService("shell_command", "mdz16_comando", map[string]interface{}{"comando": "stop"}); err != nil {
-		return fmt.Errorf("falha ao parar MDZ-16: %w", err)
+	if err := callHAService("media_player", "media_stop", map[string]interface{}{"entity_id": mdz16MediaPlayerEntity}); err != nil {
+		return fmt.Errorf("falha ao parar MDZ-16 via DLNA: %w", err)
 	}
-	addLog("HA", "MDZ-16 parada (stop)")
+	addLog("HA", "MDZ-16 (DLNA) parada (media_stop)")
 	return nil
 }
 
@@ -158,6 +209,8 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Accept-Ranges", "none")
+		w.Header().Set("icy-name", "Radio MDZ-16")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		return
@@ -221,6 +274,8 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Accept-Ranges", "none")
+	w.Header().Set("icy-name", "Radio MDZ-16")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 
@@ -293,16 +348,31 @@ func handleMDZ16TTSWav(w http.ResponseWriter, r *http.Request) {
 	mdz16Mu.Unlock()
 
 	if len(wav) == 0 {
-		http.Error(w, "Nenhum TTS em memória", http.StatusNotFound)
+		http.Error(w, "Nenhum TTS WAV em memória", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "audio/wav")
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(wav)))
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodGet {
-		_, _ = w.Write(wav)
+	http.ServeContent(w, r, "tts.wav", time.Time{}, bytes.NewReader(wav))
+}
+
+func handleMDZ16TTSMp3(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	mdz16Mu.Lock()
+	mp3 := make([]byte, len(mdz16TTSMp3))
+	copy(mp3, mdz16TTSMp3)
+	mdz16Mu.Unlock()
+
+	if len(mp3) == 0 {
+		http.Error(w, "Nenhum TTS MP3 em memória", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, "tts.mp3", time.Time{}, bytes.NewReader(mp3))
 }
 
 func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
