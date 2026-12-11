@@ -1,0 +1,411 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+const haLocalBaseURL = "http://192.168.100.10:8099"
+
+var (
+	mdz16Mu            sync.Mutex
+	mdz16RadioURL      string
+	mdz16RadioCancel   context.CancelFunc
+	mdz16RadioStreamID uint64
+	mdz16TTSWav        []byte
+)
+
+func convertAudioToMDZ16Wav(audioBytes []byte) ([]byte, error) {
+	if len(audioBytes) == 0 {
+		return nil, fmt.Errorf("áudio vazio")
+	}
+	cmd := exec.Command(
+		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0",
+		"-af", "adelay=250|250,aresample=24000",
+		"-ac", "1",
+		"-acodec", "pcm_s16le",
+		"-f", "wav",
+		"pipe:1",
+	)
+	cmd.Stdin = bytes.NewReader(audioBytes)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg wav: %v (%s)", err, strings.TrimSpace(errBuf.String()))
+	}
+	if out.Len() == 0 {
+		return nil, fmt.Errorf("ffmpeg gerou wav vazio")
+	}
+	return out.Bytes(), nil
+}
+
+func convertWavToOgg(wavBytes []byte) ([]byte, error) {
+	if len(wavBytes) == 0 {
+		return nil, fmt.Errorf("wav vazio")
+	}
+	cmd := exec.Command(
+		"ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0",
+		"-c:a", "libopus",
+		"-b:a", "32k",
+		"-f", "ogg",
+		"pipe:1",
+	)
+	cmd.Stdin = bytes.NewReader(wavBytes)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg ogg: %v (%s)", err, strings.TrimSpace(errBuf.String()))
+	}
+	if out.Len() == 0 {
+		return nil, fmt.Errorf("ffmpeg gerou ogg vazio")
+	}
+	return out.Bytes(), nil
+}
+
+func speakTextOnMDZ16(text string) (int, error) {
+	clean := strings.TrimSpace(reTranscricao.ReplaceAllString(text, ""))
+	if clean == "" {
+		return 0, fmt.Errorf("texto vazio para falar na MDZ-16")
+	}
+
+	rawAudio, err := generateTTSAudio(clean)
+	if err != nil {
+		return 0, fmt.Errorf("erro TTS: %w", err)
+	}
+
+	wavBytes, err := convertAudioToMDZ16Wav(rawAudio)
+	if err != nil {
+		return 0, err
+	}
+
+	mdz16Mu.Lock()
+	mdz16TTSWav = wavBytes
+	mdz16Mu.Unlock()
+
+	ttsURL := fmt.Sprintf("%s/api/mdz16/tts.wav?t=%d", haLocalBaseURL, time.Now().UnixMilli())
+	if err := callHAService("shell_command", "mdz16_tocar_wav_url", map[string]interface{}{"url": ttsURL}); err != nil {
+		return len(wavBytes), fmt.Errorf("falha ao tocar WAV na MDZ-16: %w", err)
+	}
+	return len(wavBytes), nil
+}
+
+func startRadioOnMDZ16(targetURL string) error {
+	targetURL = strings.TrimSpace(targetURL)
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		return fmt.Errorf("URL inválida: precisa começar com http:// ou https://")
+	}
+
+	mdz16Mu.Lock()
+	if mdz16RadioCancel != nil {
+		mdz16RadioCancel()
+		mdz16RadioCancel = nil
+	}
+	mdz16RadioURL = targetURL
+	mdz16Mu.Unlock()
+
+	proxyURL := fmt.Sprintf("%s/api/mdz16/radio?t=%d", haLocalBaseURL, time.Now().UnixMilli())
+	if err := callHAService("shell_command", "mdz16_tocar_url", map[string]interface{}{"url": proxyURL}); err != nil {
+		return fmt.Errorf("falha ao iniciar rádio na MDZ-16: %w", err)
+	}
+	addLog("HA", fmt.Sprintf("MDZ-16 tocando rádio via proxy: %s", targetURL))
+	return nil
+}
+
+func stopRadioOnMDZ16() error {
+	mdz16Mu.Lock()
+	if mdz16RadioCancel != nil {
+		mdz16RadioCancel()
+		mdz16RadioCancel = nil
+	}
+	mdz16Mu.Unlock()
+
+	if err := callHAService("shell_command", "mdz16_comando", map[string]interface{}{"comando": "stop"}); err != nil {
+		return fmt.Errorf("falha ao parar MDZ-16: %w", err)
+	}
+	addLog("HA", "MDZ-16 parada (stop)")
+	return nil
+}
+
+func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if targetURL == "" {
+		mdz16Mu.Lock()
+		targetURL = mdz16RadioURL
+		mdz16Mu.Unlock()
+	}
+
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		http.Error(w, "URL inválida ou não definida (use ?url=http(s)://...)", http.StatusBadRequest)
+		return
+	}
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	mdz16Mu.Lock()
+	if mdz16RadioCancel != nil {
+		mdz16RadioCancel()
+	}
+	mdz16RadioStreamID++
+	myID := mdz16RadioStreamID
+	mdz16RadioCancel = cancel
+	mdz16Mu.Unlock()
+
+	defer func() {
+		cancel()
+		mdz16Mu.Lock()
+		if mdz16RadioStreamID == myID {
+			mdz16RadioCancel = nil
+		}
+		mdz16Mu.Unlock()
+	}()
+
+	cmd := exec.CommandContext(
+		ctx,
+		"ffmpeg",
+		"-hide_banner", "-loglevel", "error",
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+		"-user_agent", "Mozilla/5.0",
+		"-i", targetURL,
+		"-vn",
+		"-acodec", "libmp3lame",
+		"-b:a", "128k",
+		"-ar", "44100",
+		"-ac", "2",
+		"-f", "mp3",
+		"pipe:1",
+	)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		http.Error(w, "Erro ao abrir pipe ffmpeg", http.StatusInternalServerError)
+		return
+	}
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+
+	if err := cmd.Start(); err != nil {
+		http.Error(w, fmt.Sprintf("Erro ao iniciar ffmpeg: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 8192)
+	for {
+		n, readErr := stdout.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				break
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			if readErr != io.EOF && ctx.Err() == nil && errBuf.Len() > 0 {
+				addLog("WARN", fmt.Sprintf("Proxy rádio MDZ-16 encerrado: %s", strings.TrimSpace(errBuf.String())))
+			}
+			break
+		}
+	}
+}
+
+func handleMDZ16PlayRadio(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "JSON inválido", http.StatusBadRequest)
+		return
+	}
+	if err := startRadioOnMDZ16(req.URL); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "url": strings.TrimSpace(req.URL)})
+}
+
+func handleMDZ16Stop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := stopRadioOnMDZ16(); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok"})
+}
+
+func handleMDZ16TTSWav(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	mdz16Mu.Lock()
+	wav := make([]byte, len(mdz16TTSWav))
+	copy(wav, mdz16TTSWav)
+	mdz16Mu.Unlock()
+
+	if len(wav) == 0 {
+		http.Error(w, "Nenhum TTS em memória", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(wav)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(wav)
+	}
+}
+
+func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	settingsMu.RLock()
+	chatID := strings.TrimSpace(settings.AdminChatID)
+	settingsMu.RUnlock()
+	if chatID == "" {
+		chatID = "mdz16"
+	}
+
+	userName := "Jhonatan"
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+
+	var reply string
+	var modelUsed string
+	var tokensUsed int64
+	var userMsgLog string
+
+	if strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "application/octet-stream") {
+		rawBytes, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
+		if err != nil || len(rawBytes) < 64 {
+			http.Error(w, "Áudio vazio ou inválido", http.StatusBadRequest)
+			return
+		}
+		oggBytes := rawBytes
+		if !strings.Contains(ct, "ogg") {
+			var convErr error
+			oggBytes, convErr = convertWavToOgg(rawBytes)
+			if convErr != nil {
+				http.Error(w, convErr.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		res, err := callGeminiAI(chatID, userName, "", oggBytes)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		reply = strings.TrimSpace(reTranscricao.ReplaceAllString(res.SpokenText, ""))
+		modelUsed = res.ModelUsed
+		tokensUsed = res.TokensUsed
+		userMsgLog = res.Transcript
+		if userMsgLog == "" {
+			userMsgLog = "[PTT Caixa MDZ-16]"
+		}
+	} else {
+		var req struct {
+			Text      string `json:"text"`
+			User      string `json:"user"`
+			SpeakOnly bool   `json:"speak_only"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "JSON inválido", http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(req.User) != "" {
+			userName = strings.TrimSpace(req.User)
+		}
+		text := strings.TrimSpace(req.Text)
+		if text == "" {
+			http.Error(w, "Campo 'text' vazio", http.StatusBadRequest)
+			return
+		}
+		userMsgLog = text
+		if req.SpeakOnly {
+			reply = text
+		} else {
+			res, err := callGeminiAI(chatID, userName, text, nil)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			reply = strings.TrimSpace(reTranscricao.ReplaceAllString(res.SpokenText, ""))
+			modelUsed = res.ModelUsed
+			tokensUsed = res.TokensUsed
+		}
+	}
+
+	wavLen, err := speakTextOnMDZ16(reply)
+	if err != nil {
+		addLog("WARN", fmt.Sprintf("Erro ao falar resposta na MDZ-16: %v", err))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "error",
+			"reply":  reply,
+			"error":  err.Error(),
+		})
+		return
+	}
+
+	saveConversationRecord(chatID, userName, "MDZ-16", userMsgLog, reply, modelUsed, tokensUsed)
+	addLog("VOICE", fmt.Sprintf("Resposta falada na MDZ-16 (%d bytes WAV): %s", wavLen, reply))
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":    "ok",
+		"reply":     reply,
+		"wav_bytes": wavLen,
+	})
+}

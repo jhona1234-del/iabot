@@ -1,6 +1,6 @@
 name: "IABoT"
 description: "Assistente IA Autônomo (Herbie) com Telegram, Voz Gemini TTS, Controle HA, Cuidado Pet SQLite e Histórico de Conversas"
-version: "1.6.3"
+version: "1.6.4"
 slug: "iabot"
 init: false
 arch:

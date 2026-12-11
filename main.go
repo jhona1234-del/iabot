@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.6.3"
+	AppVersion       = "1.6.4"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -1252,6 +1252,33 @@ func buildGeminiTools(petName string) []GeminiTool {
 						"required": []string{"domain", "service", "entity_id"},
 					},
 				},
+				{
+					Name:        "caixa_xiaomi_mdz16",
+					Description: "Controla a caixa de som Xiaomi MDZ-16 (falar mensagem TTS na caixa, tocar rádio/URL web, parar ou ajustar volume).",
+					Parameters: map[string]interface{}{
+						"type": "OBJECT",
+						"properties": map[string]interface{}{
+							"acao": map[string]interface{}{
+								"type":        "STRING",
+								"enum":        []string{"falar", "tocar_radio", "parar", "volume"},
+								"description": "Ação na caixa Xiaomi MDZ-16: 'falar' (fala texto em voz alta), 'tocar_radio' (toca URL HTTP/HTTPS via proxy), 'parar' (stop), 'volume' (ajusta 0..100).",
+							},
+							"texto": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Texto para falar na caixa (quando acao='falar').",
+							},
+							"url": map[string]interface{}{
+								"type":        "STRING",
+								"description": "URL HTTP/HTTPS da rádio ou áudio (quando acao='tocar_radio').",
+							},
+							"volume": map[string]interface{}{
+								"type":        "NUMBER",
+								"description": "Volume de 0 a 100 (quando acao='volume').",
+							},
+						},
+						"required": []string{"acao"},
+					},
+				},
 			},
 		},
 	}
@@ -1342,6 +1369,52 @@ func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[str
 		}
 		addLog("HA", fmt.Sprintf("Executado via Tool Calling: %s.%s -> %s", domain, service, entityID))
 		return map[string]interface{}{"ok": true, "entity_id": entityID, "service": domain + "." + service}, false, entityID
+
+	case "caixa_xiaomi_mdz16":
+		acao, _ := fc.Args["acao"].(string)
+		acao = strings.ToLower(strings.TrimSpace(acao))
+		switch acao {
+		case "falar":
+			texto, _ := fc.Args["texto"].(string)
+			wavLen, err := speakTextOnMDZ16(texto)
+			if err != nil {
+				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+			}
+			return map[string]interface{}{"ok": true, "acao": "falar", "wav_bytes": wavLen}, false, "MDZ-16 falar"
+		case "tocar_radio":
+			radioURL, _ := fc.Args["url"].(string)
+			if err := startRadioOnMDZ16(radioURL); err != nil {
+				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+			}
+			return map[string]interface{}{"ok": true, "acao": "tocar_radio", "url": radioURL}, false, "MDZ-16 rádio"
+		case "parar":
+			if err := stopRadioOnMDZ16(); err != nil {
+				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+			}
+			return map[string]interface{}{"ok": true, "acao": "parar"}, false, "MDZ-16 stop"
+		case "volume":
+			var vol float64
+			switch v := fc.Args["volume"].(type) {
+			case float64:
+				vol = v
+			case int:
+				vol = float64(v)
+			case string:
+				vol, _ = strconv.ParseFloat(strings.TrimSpace(v), 64)
+			}
+			vInt := int(vol)
+			if vInt < 0 {
+				vInt = 0
+			} else if vInt > 100 {
+				vInt = 100
+			}
+			if err := callHAService("shell_command", "mdz16_volume", map[string]interface{}{"volume": vInt}); err != nil {
+				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+			}
+			return map[string]interface{}{"ok": true, "acao": "volume", "volume": vInt}, false, fmt.Sprintf("MDZ-16 volume %d%%", vInt)
+		default:
+			return map[string]interface{}{"ok": false, "error": "acao inválida para caixa_xiaomi_mdz16"}, false, ""
+		}
 	}
 	return map[string]interface{}{"ok": false, "error": "função desconhecida"}, false, ""
 }
@@ -2786,6 +2859,11 @@ func main() {
 	mux.HandleFunc("/api/thor/log", handleThorLogAPI)
 	mux.HandleFunc("/api/thor/undo", handleThorUndoAPI)
 	mux.HandleFunc("/api/thor/summary", handleThorSummaryAPI)
+	mux.HandleFunc("/api/mdz16/radio", handleMDZ16RadioStream)
+	mux.HandleFunc("/api/mdz16/play_radio", handleMDZ16PlayRadio)
+	mux.HandleFunc("/api/mdz16/stop", handleMDZ16Stop)
+	mux.HandleFunc("/api/mdz16/tts.wav", handleMDZ16TTSWav)
+	mux.HandleFunc("/api/mdz16/ask", handleMDZ16Ask)
 
 	port := os.Getenv("PORT")
 	if port == "" {
