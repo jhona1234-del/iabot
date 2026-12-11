@@ -195,6 +195,8 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	addLog("INFO", fmt.Sprintf("MDZ-16 radio req: %s %s UA=%q Range=%q", r.Method, r.URL.Path, r.UserAgent(), r.Header.Get("Range")))
+
 	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	if targetURL == "" {
 		mdz16Mu.Lock()
@@ -211,7 +213,8 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/mpeg")
 		w.Header().Set("Accept-Ranges", "none")
 		w.Header().Set("icy-name", "Radio MDZ-16")
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("icy-br", "128")
+		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -249,6 +252,8 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		"-b:a", "128k",
 		"-ar", "44100",
 		"-ac", "2",
+		"-write_xing", "0",
+		"-id3v2_version", "0",
 		"-f", "mp3",
 		"pipe:1",
 	)
@@ -273,22 +278,55 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		_ = cmd.Wait()
 	}()
 
-	w.Header().Set("Content-Type", "audio/mpeg")
-	w.Header().Set("Accept-Ranges", "none")
-	w.Header().Set("icy-name", "Radio MDZ-16")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
+	firstBuf := make([]byte, 8192)
+	firstN, firstErr := stdout.Read(firstBuf)
+	if firstN <= 0 {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" && firstErr != nil {
+			msg = firstErr.Error()
+		}
+		addLog("WARN", fmt.Sprintf("Falha upstream rádio MDZ-16 (%s): %s", targetURL, msg))
+		http.Error(w, "Falha ao conectar na rádio de origem: "+msg, http.StatusBadGateway)
+		return
+	}
 
-	flusher, _ := w.(http.Flusher)
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "Hijacker não suportado", http.StatusInternalServerError)
+		return
+	}
+	conn, bufrw, hErr := hj.Hijack()
+	if hErr != nil {
+		addLog("WARN", fmt.Sprintf("Erro hijack rádio MDZ-16: %v", hErr))
+		return
+	}
+	defer conn.Close()
+
+	header := "HTTP/1.0 200 OK\r\n" +
+		"Content-Type: audio/mpeg\r\n" +
+		"icy-name: Radio MDZ-16\r\n" +
+		"icy-br: 128\r\n" +
+		"Cache-Control: no-cache\r\n" +
+		"Connection: close\r\n\r\n"
+	if _, err := bufrw.WriteString(header); err != nil {
+		return
+	}
+	if _, err := bufrw.Write(firstBuf[:firstN]); err != nil {
+		return
+	}
+	if err := bufrw.Flush(); err != nil {
+		return
+	}
+
 	buf := make([]byte, 8192)
 	for {
+		if ctx.Err() != nil {
+			break
+		}
 		n, readErr := stdout.Read(buf)
 		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+			if _, writeErr := conn.Write(buf[:n]); writeErr != nil {
 				break
-			}
-			if flusher != nil {
-				flusher.Flush()
 			}
 		}
 		if readErr != nil {
