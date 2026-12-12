@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.6.9"
+	AppVersion       = "1.7.0"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -90,7 +90,6 @@ var (
 		"gemini-3.5-flash-lite",
 		"gemini-3.8-flash",
 		"gemini-3.1-flash-lite",
-		"gemini-2.5-flash-lite",
 		"gemma-4-31b-it",
 	}
 
@@ -139,7 +138,7 @@ func loadSettings() {
 		BotName:           "Herbie",
 		EnableAI:          true,
 		GeminiModel:       "gemini-3.5-flash-lite",
-		ModelsPriority:    "gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it",
+		ModelsPriority:    "gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemma-4-31b-it",
 		VoiceResponseMode: "auto",
 		VoiceName:         "Fenrir",
 		PetName:           "Thor",
@@ -187,8 +186,9 @@ func loadSettings() {
 		settings.GeminiModel = "gemini-3.5-flash-lite"
 	}
 	if settings.ModelsPriority == "" {
-		settings.ModelsPriority = "gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it"
+		settings.ModelsPriority = "gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemma-4-31b-it"
 	}
+	settings.ModelsPriority, settings.GeminiModel = sanitizeModels(settings.ModelsPriority, settings.GeminiModel)
 	if strings.TrimSpace(settings.PetName) == "" {
 		settings.PetName = "Thor"
 	}
@@ -198,6 +198,33 @@ func loadSettings() {
 	if settings.PetWaterGoal <= 0 {
 		settings.PetWaterGoal = 80
 	}
+}
+
+func sanitizeModels(priorityStr, selectedModel string) (string, string) {
+	isDeprecated := func(m string) bool {
+		return strings.EqualFold(strings.TrimSpace(m), "gemini-2.5-flash-lite")
+	}
+	var kept []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(priorityStr, ",") {
+		m := strings.TrimSpace(part)
+		if m == "" || isDeprecated(m) {
+			continue
+		}
+		key := strings.ToLower(m)
+		if !seen[key] {
+			seen[key] = true
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) == 0 {
+		kept = append(kept, defaultModelsPriority...)
+	}
+	sel := strings.TrimSpace(selectedModel)
+	if sel == "" || isDeprecated(sel) {
+		sel = "gemini-3.5-flash-lite"
+	}
+	return strings.Join(kept, ", "), sel
 }
 
 func saveSettings() error {
@@ -897,6 +924,61 @@ func pcmToWav(pcm []byte, sampleRate int, channels int, bitsPerSample int) []byt
 	return buf.Bytes()
 }
 
+func extractGeminiPCM(raw []byte, mime string) ([]byte, int, int) {
+	rate := 24000
+	channels := 1
+	var pcm []byte
+
+	if len(raw) >= 12 && string(raw[0:4]) == "RIFF" && string(raw[8:12]) == "WAVE" {
+		offset := 12
+		for offset+8 <= len(raw) {
+			chunkID := string(raw[offset : offset+4])
+			chunkSize := int(binary.LittleEndian.Uint32(raw[offset+4 : offset+8]))
+			bodyStart := offset + 8
+			avail := len(raw) - bodyStart
+			if chunkSize > avail {
+				chunkSize = avail
+			}
+			if chunkID == "fmt " && chunkSize >= 16 {
+				if ch := int(binary.LittleEndian.Uint16(raw[bodyStart+2 : bodyStart+4])); ch > 0 {
+					channels = ch
+				}
+				if sr := int(binary.LittleEndian.Uint32(raw[bodyStart+4 : bodyStart+8])); sr > 0 {
+					rate = sr
+				}
+			} else if chunkID == "data" {
+				pcm = raw[bodyStart : bodyStart+chunkSize]
+				break
+			}
+			step := chunkSize
+			if step%2 != 0 {
+				step++
+			}
+			offset = bodyStart + step
+		}
+	} else {
+		pcm = raw
+		lowerMime := strings.ToLower(mime)
+		if idx := strings.Index(lowerMime, "rate="); idx >= 0 {
+			rest := lowerMime[idx+5:]
+			end := 0
+			for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+				end++
+			}
+			if end > 0 {
+				if parsed, err := strconv.Atoi(rest[:end]); err == nil && parsed > 0 {
+					rate = parsed
+				}
+			}
+		}
+	}
+
+	if len(pcm)%2 != 0 {
+		pcm = pcm[:len(pcm)-1]
+	}
+	return pcm, rate, channels
+}
+
 func generateTTSAudio(text string) ([]byte, error) {
 	cleanText := stripHTMLTags(text)
 	cleanText = strings.ReplaceAll(cleanText, "*", "")
@@ -949,8 +1031,14 @@ func generateTTSAudio(text string) ([]byte, error) {
 
 		payload, _ := json.Marshal(ttsReqBody)
 		for _, ttsModel := range ttsModelsPriority {
-			geminiTTSURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", ttsModel, apiKey)
-			resp, err := httpClient.Post(geminiTTSURL, "application/json", bytes.NewBuffer(payload))
+			geminiTTSURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", ttsModel)
+			req, reqErr := http.NewRequest("POST", geminiTTSURL, bytes.NewBuffer(payload))
+			if reqErr != nil {
+				continue
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-goog-api-key", apiKey)
+			resp, err := httpClient.Do(req)
 			if err != nil {
 				continue
 			}
@@ -979,12 +1067,12 @@ func generateTTSAudio(text string) ([]byte, error) {
 
 			for _, p := range gResp.Candidates[0].Content.Parts {
 				if p.InlineData != nil && p.InlineData.Data != "" {
-					if pcmBytes, b64Err := base64.StdEncoding.DecodeString(p.InlineData.Data); b64Err == nil && len(pcmBytes) > 0 {
-						// Garante alinhamento par de 16-bit (evita estalo/chiado no último sample)
-						if len(pcmBytes)%2 != 0 {
-							pcmBytes = pcmBytes[:len(pcmBytes)-1]
+					if decoded, b64Err := base64.StdEncoding.DecodeString(p.InlineData.Data); b64Err == nil && len(decoded) > 0 {
+						pcmBytes, sampleRate, channels := extractGeminiPCM(decoded, p.InlineData.MimeType)
+						if len(pcmBytes) == 0 {
+							continue
 						}
-						wavBytes := pcmToWav(pcmBytes, 24000, 1, 16)
+						wavBytes := pcmToWav(pcmBytes, sampleRate, channels, 16)
 						// Reamostra para 48kHz (Opus nativo), remove apenas ruído residual do final com fade-out suave de 40ms e adiciona 250ms de silêncio final (evita corte/chiado no Telegram e DLNA)
 						cmd := exec.Command(
 							"ffmpeg", "-y", "-f", "wav", "-i", "pipe:0",
@@ -1167,9 +1255,10 @@ type GeminiTool struct {
 }
 
 type GeminiRequest struct {
-	Contents          []GeminiContent `json:"contents"`
-	SystemInstruction *GeminiContent  `json:"systemInstruction,omitempty"`
-	Tools             []GeminiTool    `json:"tools,omitempty"`
+	Contents          []GeminiContent        `json:"contents"`
+	SystemInstruction *GeminiContent         `json:"systemInstruction,omitempty"`
+	Tools             []GeminiTool           `json:"tools,omitempty"`
+	GenerationConfig  map[string]interface{} `json:"generationConfig,omitempty"`
 }
 
 type GeminiResponse struct {
@@ -1260,22 +1349,27 @@ func buildGeminiTools(petName string) []GeminiTool {
 				},
 				{
 					Name:        "caixa_xiaomi_mdz16",
-					Description: "Controla a caixa de som Xiaomi MDZ-16 (falar mensagem TTS na caixa, tocar rádio/URL web, parar ou ajustar volume).",
+					Description: "Use SEMPRE que o usuário pedir para falar/responder/tocar algo na caixa, caixinha, Xiaomi ou caixa de som. Para responder pela caixa, use acao='falar' com o texto COMPLETO da sua resposta. Para rádio, prefira 'radio' (nome da favorita); 'url' só para links informados pelo usuário.",
 					Parameters: map[string]interface{}{
 						"type": "OBJECT",
 						"properties": map[string]interface{}{
 							"acao": map[string]interface{}{
 								"type":        "STRING",
 								"enum":        []string{"falar", "tocar_radio", "parar", "volume"},
-								"description": "Ação na caixa Xiaomi MDZ-16: 'falar' (fala texto em voz alta), 'tocar_radio' (toca URL HTTP/HTTPS via proxy), 'parar' (stop), 'volume' (ajusta 0..100).",
+								"description": "Ação na caixa Xiaomi MDZ-16: 'falar' (fala texto em voz alta na caixa), 'tocar_radio' (toca rádio favorita ou URL), 'parar' (stop), 'volume' (ajusta 0..100).",
 							},
 							"texto": map[string]interface{}{
 								"type":        "STRING",
-								"description": "Texto para falar na caixa (quando acao='falar').",
+								"description": "Texto completo para falar na caixa (quando acao='falar').",
+							},
+							"radio": map[string]interface{}{
+								"type":        "STRING",
+								"enum":        mdz16FavoriteNames(),
+								"description": "Nome exato da rádio favorita (quando acao='tocar_radio'). Prefira este campo em vez de 'url'.",
 							},
 							"url": map[string]interface{}{
 								"type":        "STRING",
-								"description": "URL HTTP/HTTPS da rádio ou áudio (quando acao='tocar_radio').",
+								"description": "URL HTTP/HTTPS informada diretamente pelo usuário (quando acao='tocar_radio' e não estiver na lista de favoritas).",
 							},
 							"volume": map[string]interface{}{
 								"type":        "NUMBER",
@@ -1382,17 +1476,35 @@ func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[str
 		switch acao {
 		case "falar":
 			texto, _ := fc.Args["texto"].(string)
-			wavLen, err := speakTextOnMDZ16(texto)
-			if err != nil {
-				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
+			texto = strings.TrimSpace(texto)
+			if texto == "" {
+				return map[string]interface{}{"ok": false, "error": "texto vazio para falar"}, false, ""
 			}
-			return map[string]interface{}{"ok": true, "acao": "falar", "wav_bytes": wavLen}, false, "MDZ-16 falar"
+			mdz16Mu.Lock()
+			mdz16LastAction = time.Now()
+			mdz16Mu.Unlock()
+			go func(t string) {
+				if n, err := speakTextOnMDZ16(t); err != nil {
+					addLog("WARN", fmt.Sprintf("Erro ao falar na MDZ-16 via Herbie: %v", err))
+				} else {
+					addLog("VOICE", fmt.Sprintf("Resposta falada na MDZ-16 via Herbie (%d bytes MP3)", n))
+				}
+			}(texto)
+			return map[string]interface{}{"ok": true, "acao": "falar", "status": "falando na caixa"}, false, "MDZ-16 falar"
 		case "tocar_radio":
+			radioName, _ := fc.Args["radio"].(string)
 			radioURL, _ := fc.Args["url"].(string)
+			if strings.TrimSpace(radioName) != "" {
+				if resolved, ok := findMDZ16Favorite(radioName); ok {
+					radioURL = resolved
+				} else if strings.TrimSpace(radioURL) == "" {
+					return map[string]interface{}{"ok": false, "error": fmt.Sprintf("rádio favorita '%s' não encontrada", radioName)}, false, ""
+				}
+			}
 			if err := startRadioOnMDZ16(radioURL); err != nil {
 				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
 			}
-			return map[string]interface{}{"ok": true, "acao": "tocar_radio", "url": radioURL}, false, "MDZ-16 rádio"
+			return map[string]interface{}{"ok": true, "acao": "tocar_radio", "url": radioURL, "radio": radioName}, false, "MDZ-16 rádio"
 		case "parar":
 			if err := stopRadioOnMDZ16(); err != nil {
 				return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
@@ -1452,12 +1564,13 @@ func getModelsToTry(selectedModel, priorityStr string) []string {
 
 func postGeminiWithTimeout(ctx context.Context, modelName, apiKey string, reqBody GeminiRequest) (*GeminiResponse, error) {
 	payload, _ := json.Marshal(reqBody)
-	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", modelName, apiKey)
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", modelName)
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBuffer(payload))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", apiKey)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -1472,6 +1585,39 @@ func postGeminiWithTimeout(ctx context.Context, modelName, apiKey string, reqBod
 		return nil, fmt.Errorf("%s", geminiResp.Error.Message)
 	}
 	return &geminiResp, nil
+}
+
+func callModelWithRetry(modelName, apiKey string, reqBody GeminiRequest, timeout time.Duration) (*GeminiResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	resp, err := postGeminiWithTimeout(ctx, modelName, apiKey, reqBody)
+	cancel()
+	if err == nil {
+		return resp, nil
+	}
+
+	lowErr := strings.ToLower(err.Error())
+	if reqBody.GenerationConfig != nil && strings.Contains(lowErr, "thinking") {
+		retryBody := reqBody
+		retryBody.GenerationConfig = nil
+		ctx2, cancel2 := context.WithTimeout(context.Background(), timeout)
+		resp2, err2 := postGeminiWithTimeout(ctx2, modelName, apiKey, retryBody)
+		cancel2()
+		return resp2, err2
+	}
+
+	if strings.Contains(lowErr, "high demand") ||
+		strings.Contains(lowErr, "overloaded") ||
+		strings.Contains(lowErr, "503") ||
+		strings.Contains(lowErr, "unavailable") ||
+		strings.Contains(lowErr, "429") {
+		time.Sleep(2 * time.Second)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), timeout)
+		resp2, err2 := postGeminiWithTimeout(ctx2, modelName, apiKey, reqBody)
+		cancel2()
+		return resp2, err2
+	}
+
+	return nil, err
 }
 
 func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (GeminiCallResult, error) {
@@ -1523,14 +1669,15 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 	}
 
 	tools := buildGeminiTools(petName)
-	timeoutPerModel := 15 * time.Second
+	timeoutPerModel := 25 * time.Second
 	if hasAudio {
-		timeoutPerModel = 22 * time.Second
+		timeoutPerModel = 40 * time.Second
 	}
 
 	var lastErr error
 	for _, modelName := range modelsToTry {
-		isGemma := strings.HasPrefix(strings.ToLower(modelName), "gemma")
+		lowModel := strings.ToLower(modelName)
+		isGemma := strings.HasPrefix(lowModel, "gemma")
 		if hasAudio && isGemma {
 			continue
 		}
@@ -1557,11 +1704,16 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 				},
 				Tools: tools,
 			}
+			if strings.HasPrefix(lowModel, "gemini-3") || strings.HasPrefix(lowModel, "gemini-4") {
+				reqBody.GenerationConfig = map[string]interface{}{
+					"thinkingConfig": map[string]interface{}{
+						"thinkingLevel": "low",
+					},
+				}
+			}
 		}
 
-		reqCtx, reqCancel := context.WithTimeout(context.Background(), timeoutPerModel)
-		geminiResp, err := postGeminiWithTimeout(reqCtx, modelName, apiKey, reqBody)
-		reqCancel()
+		geminiResp, err := callModelWithRetry(modelName, apiKey, reqBody, timeoutPerModel)
 		if err != nil {
 			lastErr = err
 			addLog("WARN", fmt.Sprintf("Modelo %s falhou/cota (%v). Alternando imediatamente...", modelName, err))
@@ -1618,9 +1770,7 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 			})
 
 			reqBody.Contents = turnContents
-			reqCtx2, reqCancel2 := context.WithTimeout(context.Background(), timeoutPerModel)
-			geminiResp2, err2 := postGeminiWithTimeout(reqCtx2, modelName, apiKey, reqBody)
-			reqCancel2()
+			geminiResp2, err2 := callModelWithRetry(modelName, apiKey, reqBody, timeoutPerModel)
 			if err2 == nil && len(geminiResp2.Candidates) > 0 {
 				totalTokens += geminiResp2.UsageMetadata.TotalTokenCount
 				textPieces = nil
@@ -1685,7 +1835,7 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 			return GeminiCallResult{SpokenText: "⚠️ A chave da API do Gemini configurada é inválida ou expirou. Por favor, acesse o painel do IABoT e salve uma chave válida do Google AI Studio."}, nil
 		}
 	}
-	return GeminiCallResult{SpokenText: fmt.Sprintf("⚠️ Todos os modelos da fila (%s) estão ocupados no momento. Aguarde alguns instantes!", strings.Join(modelsToTry, ", "))}, nil
+	return GeminiCallResult{SpokenText: "⚠️ O Gemini (Google) está lento/sobrecarregado agora e não respondeu a tempo. Tenta de novo em 1 minutinho?"}, nil
 }
 
 // ==========================================
@@ -2366,7 +2516,7 @@ func handleIncomingMessage(token string, msg *struct {
 			shouldReplyVoice = true
 		}
 
-		if shouldReplyVoice && spokenReply != "" {
+		if shouldReplyVoice && spokenReply != "" && !strings.HasPrefix(strings.TrimSpace(spokenReply), "⚠️") {
 			audioResp, err := generateTTSAudio(spokenReply)
 			if err == nil && len(audioResp) > 0 {
 				err = sendTelegramVoice(token, userChatID, audioResp, "")
@@ -2642,6 +2792,7 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		if payload.SystemPrompt != "" {
 			settings.SystemPrompt = strings.TrimSpace(payload.SystemPrompt)
 		}
+		settings.ModelsPriority, settings.GeminiModel = sanitizeModels(settings.ModelsPriority, settings.GeminiModel)
 		settings.EnableAI = payload.EnableAI
 		settingsMu.Unlock()
 
@@ -2865,6 +3016,7 @@ func main() {
 	mux.HandleFunc("/api/thor/log", handleThorLogAPI)
 	mux.HandleFunc("/api/thor/undo", handleThorUndoAPI)
 	mux.HandleFunc("/api/thor/summary", handleThorSummaryAPI)
+	mux.HandleFunc("/api/mdz16/radios", handleMDZ16Radios)
 	mux.HandleFunc("/api/mdz16/radio", handleMDZ16RadioStream)
 	mux.HandleFunc("/api/mdz16/radio.mp3", handleMDZ16RadioStream)
 	mux.HandleFunc("/api/mdz16/play_radio", handleMDZ16PlayRadio)

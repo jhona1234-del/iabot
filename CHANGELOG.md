@@ -1,3 +1,10 @@
+## 1.7.0
+- Correção definitiva do estouro/chiado no final do TTS: extração correta apenas do chunk `data` do WAV retornado pelo Gemini, descartando os metadados C2PA/SynthID do final antes de codificar
+- Respostas de voz e modelos mais estáveis: `thinkingConfig` em nível `low` nos modelos Gemini 3/4, timeouts ampliados (25s texto / 40s áudio) e retry automático em sobrecarga (503/429)
+- Removido o modelo descontinuado `gemini-2.5-flash-lite` da fila padrão e das configurações salvas; chave da API movida para o cabeçalho HTTP `x-goog-api-key` (sem aparecer nos logs)
+- Lista ordenada de rádios favoritas da Caixa Xiaomi (CC247, K-LOVE, K-LOVE 2000s/90s/80s, Rede Mensagem, Novo Tempo, Antena 1 POA, Continental POA, Atlântida POA, The Breeze) com endpoint `GET /api/mdz16/radios` e suporte por nome
+- Ferramenta `caixa_xiaomi_mdz16` aprimorada para o Herbie tocar rádios favoritas pelo nome e falar na caixa de forma assíncrona sem interromper o áudio escolhido
+
 ## 1.6.9
 - Rádio contínua na Caixa Xiaomi (MDZ-16): resposta `HTTP 200 OK` com `Accept-Ranges: none` (sem `Content-Length` artificial e sem `icy-*`), eliminando o seek do LibVLC aos 4s e mantendo a rádio tocando sem cortes
 - Correção do corte e chiado no final dos áudios de voz (TTS do Herbie): substituído o corte abrupto por limpeza de ruído apenas na cauda + fade-out suave de 40ms + 250ms de silêncio final no Opus

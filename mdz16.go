@@ -25,7 +25,48 @@ var (
 	mdz16RadioStreamID uint64
 	mdz16TTSWav        []byte
 	mdz16TTSMp3        []byte
+	mdz16LastAction    time.Time
 )
+
+type MDZ16RadioFavorite struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+var mdz16Favorites = []MDZ16RadioFavorite{
+	{Name: "CC247", URL: "https://26283.live.streamtheworld.com/CC247AAC.aac"},
+	{Name: "K-LOVE", URL: "https://maestro.emfcdn.com/stream_for/k-love/airable/aac"},
+	{Name: "K-LOVE 2000s", URL: "https://maestro.emfcdn.com/stream_for/k-love-2000s/airable/aac"},
+	{Name: "K-LOVE 90s", URL: "https://maestro.emfcdn.com/stream_for/k-love-90s/airable/aac"},
+	{Name: "K-LOVE 80s", URL: "https://maestro.emfcdn.com/stream_for/k-love-80s/airable/aac"},
+	{Name: "Rede Mensagem", URL: "https://stm27.xcast.com.br:10730/stream"},
+	{Name: "Novo Tempo", URL: "https://streamradio.novotempo.com/CDN-RADIO-PT/smil:radionovotempo.smil/playlist.m3u8"},
+	{Name: "Antena 1 POA", URL: "https://antenaone.crossradio.com.br/stream/1"},
+	{Name: "Continental POA", URL: "https://cast3.my-control-panel.com/proxy/rede/mp3"},
+	{Name: "Atlântida POA", URL: "https://1852747t.ha.azioncdn.net/primary/atl_poa.sdp/playlist.m3u8"},
+	{Name: "The Breeze (EUA)", URL: "http://listen.181fm.com/181-breeze_128k.mp3"},
+}
+
+func findMDZ16Favorite(name string) (string, bool) {
+	needle := strings.ToLower(strings.TrimSpace(name))
+	if needle == "" {
+		return "", false
+	}
+	for _, f := range mdz16Favorites {
+		if strings.ToLower(f.Name) == needle {
+			return f.URL, true
+		}
+	}
+	return "", false
+}
+
+func mdz16FavoriteNames() []string {
+	names := make([]string, len(mdz16Favorites))
+	for i, f := range mdz16Favorites {
+		names[i] = f.Name
+	}
+	return names
+}
 
 func convertAudioToMDZ16Mp3(audioBytes []byte) ([]byte, error) {
 	if len(audioBytes) == 0 {
@@ -127,6 +168,7 @@ func speakTextOnMDZ16(text string) (int, error) {
 		mdz16RadioCancel = nil
 	}
 	mdz16TTSMp3 = mp3Bytes
+	mdz16LastAction = time.Now()
 	mdz16Mu.Unlock()
 
 	ttsURL := fmt.Sprintf("%s/api/mdz16/tts.mp3?t=%d", haLocalBaseURL, time.Now().UnixMilli())
@@ -156,6 +198,7 @@ func startRadioOnMDZ16(targetURL string) error {
 		mdz16RadioCancel = nil
 	}
 	mdz16RadioURL = targetURL
+	mdz16LastAction = time.Now()
 	mdz16Mu.Unlock()
 
 	proxyURL := fmt.Sprintf("%s/api/mdz16/radio.mp3?t=%d", haLocalBaseURL, time.Now().UnixMilli())
@@ -354,26 +397,48 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	addLog("INFO", fmt.Sprintf("MDZ-16 radio stream encerrado após %d bytes (err=%v)", totalSent, streamErr))
 }
 
+func handleMDZ16Radios(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(mdz16Favorites)
+}
+
 func handleMDZ16PlayRadio(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var req struct {
-		URL string `json:"url"`
+		URL  string `json:"url"`
+		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "JSON inválido", http.StatusBadRequest)
 		return
 	}
-	if err := startRadioOnMDZ16(req.URL); err != nil {
+	targetURL := strings.TrimSpace(req.URL)
+	favName := strings.TrimSpace(req.Name)
+	if targetURL == "" && favName != "" {
+		resolved, ok := findMDZ16Favorite(favName)
+		if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": fmt.Sprintf("Rádio favorita desconhecida: %s", favName)})
+			return
+		}
+		targetURL = resolved
+	}
+	if err := startRadioOnMDZ16(targetURL); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "url": strings.TrimSpace(req.URL)})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "url": targetURL, "name": favName})
 }
 
 func handleMDZ16Stop(w http.ResponseWriter, r *http.Request) {
@@ -436,6 +501,7 @@ func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqStart := time.Now()
 	settingsMu.RLock()
 	chatID := strings.TrimSpace(settings.AdminChatID)
 	settingsMu.RUnlock()
@@ -509,6 +575,21 @@ func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
 			modelUsed = res.ModelUsed
 			tokensUsed = res.TokensUsed
 		}
+	}
+
+	mdz16Mu.Lock()
+	toolHandled := mdz16LastAction.After(reqStart)
+	mdz16Mu.Unlock()
+
+	if toolHandled {
+		saveConversationRecord(chatID, userName, "MDZ-16", userMsgLog, reply, modelUsed, tokensUsed)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":         "ok",
+			"reply":          reply,
+			"spoken_by_tool": true,
+		})
+		return
 	}
 
 	wavLen, err := speakTextOnMDZ16(reply)
