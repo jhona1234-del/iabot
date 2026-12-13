@@ -154,13 +154,13 @@
 
           <div class="form-group">
             <label>Fila de Fallback Automático (Tentativa Instantânea e Silenciosa):</label>
-            <input type="text" id="models_priority" value="gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it">
+            <input type="text" id="models_priority" value="gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemma-4-31b-it">
             <small style="color: var(--text-muted); display: block; margin-top: 4px;">
-              💡 Fallback instantâneo com timeout de 15s por modelo para evitar travamentos em picos de demanda.
+              💡 Fallback instantâneo com timeout ampliado e retry automático em picos de demanda.
             </small>
           </div>
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px;">
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 12px;">
             <div class="form-group">
               <label>🐾 Nome do Pet:</label>
               <input type="text" id="pet_name" value="Thor" placeholder="Thor">
@@ -172,6 +172,10 @@
             <div class="form-group">
               <label>💧 Meta Água (ml/dia):</label>
               <input type="number" id="pet_water_goal" value="80" min="1">
+            </div>
+            <div class="form-group">
+              <label>🌙 Virada do Dia Pet (hora):</label>
+              <input type="number" id="pet_day_cutoff_hour" value="5" min="1" max="11">
             </div>
           </div>
 
@@ -521,12 +525,13 @@ cards:
         document.getElementById('bot_name').value = d.bot_name || 'Herbie';
         document.getElementById('admin_chat_id').value = d.admin_chat_id || '';
         document.getElementById('gemini_model').value = d.gemini_model || 'gemini-3.5-flash-lite';
-        document.getElementById('models_priority').value = d.models_priority || 'gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite, gemma-4-31b-it';
+        document.getElementById('models_priority').value = d.models_priority || 'gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.1-flash-lite, gemma-4-31b-it';
         document.getElementById('voice_response_mode').value = d.voice_response_mode || 'auto';
         document.getElementById('voice_name').value = d.voice_name || 'Fenrir';
         document.getElementById('pet_name').value = d.pet_name || 'Thor';
         document.getElementById('pet_food_goal').value = d.pet_food_goal || 140;
         document.getElementById('pet_water_goal').value = d.pet_water_goal || 80;
+        document.getElementById('pet_day_cutoff_hour').value = d.pet_day_cutoff_hour || 5;
         document.getElementById('enable_ai').checked = d.enable_ai !== false;
         document.getElementById('system_prompt').value = d.system_prompt || '';
         if (d.telegram_bot_token) document.getElementById('telegram_bot_token').value = d.telegram_bot_token;
@@ -566,6 +571,7 @@ cards:
         pet_name: document.getElementById('pet_name').value,
         pet_food_goal: parseFloat(document.getElementById('pet_food_goal').value) || 140,
         pet_water_goal: parseFloat(document.getElementById('pet_water_goal').value) || 80,
+        pet_day_cutoff_hour: parseInt(document.getElementById('pet_day_cutoff_hour').value, 10) || 5,
         enable_ai: document.getElementById('enable_ai').checked,
         system_prompt: document.getElementById('system_prompt').value,
         telegram_bot_token: document.getElementById('telegram_bot_token').value,

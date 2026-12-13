@@ -1,3 +1,8 @@
+## 1.7.1
+- Novo dia alimentar do pet com virada configurável (padrão às **05:00** da manhã): refeições entre `00:00` e `04:59` contam automaticamente no dia anterior (tanto nos botões do HA quanto pelo Herbie no Telegram)
+- Suporte a lançamento retroativo explícito (`data: YYYY-MM-DD`) via Herbie (`registrar_consumo_pet`) e na API `/api/thor/log`
+- Exposição de `dias_7d`, `dia_referencia` e `virada_dia` nos sensores do Thor para sincronizar o gráfico de 7 dias com os dias lógicos do SQLite
+
 ## 1.7.0
 - Correção definitiva do estouro/chiado no final do TTS: extração correta apenas do chunk `data` do WAV retornado pelo Gemini, descartando os metadados C2PA/SynthID do final antes de codificar
 - Respostas de voz e modelos mais estáveis: `thinkingConfig` em nível `low` nos modelos Gemini 3/4, timeouts ampliados (25s texto / 40s áudio) e retry automático em sobrecarga (503/429)

@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.7.0"
+	AppVersion       = "1.7.1"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -66,6 +66,7 @@ type IABoTSettings struct {
 	PetName           string                   `json:"pet_name"`
 	PetFoodGoal       float64                  `json:"pet_food_goal"`
 	PetWaterGoal      float64                  `json:"pet_water_goal"`
+	PetDayCutoffHour  int                      `json:"pet_day_cutoff_hour"`
 	SystemPrompt      string                   `json:"system_prompt"`
 	TelegramUsers     map[string]*TelegramUser `json:"telegram_users"`
 	UseEntityFilter   bool                     `json:"use_entity_filter"`
@@ -144,6 +145,7 @@ func loadSettings() {
 		PetName:           "Thor",
 		PetFoodGoal:       140,
 		PetWaterGoal:      80,
+		PetDayCutoffHour:  5,
 		SystemPrompt:      "Você é o Herbie, assistente inteligente, parceiro e amigo da casa do Jhonatan e da Claudia em Canoas, RS. O mascote da casa é o Thor (um Poodle Toy). Seja humano, caloroso e bem-humorado em conversas casuais, e ágil e direto em comandos práticos e cuidados com o Thor.",
 		TelegramUsers:     make(map[string]*TelegramUser),
 	}
@@ -197,6 +199,9 @@ func loadSettings() {
 	}
 	if settings.PetWaterGoal <= 0 {
 		settings.PetWaterGoal = 80
+	}
+	if settings.PetDayCutoffHour < 1 || settings.PetDayCutoffHour > 11 {
+		settings.PetDayCutoffHour = 5
 	}
 }
 
@@ -1307,6 +1312,10 @@ func buildGeminiTools(petName string) []GeminiTool {
 								"enum":        []string{"g", "ml"},
 								"description": "Use 'g' para comida e 'ml' para água.",
 							},
+							"data": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Opcional. Data retroativa no formato YYYY-MM-DD apenas se o usuário pedir explicitamente para lançar em um dia anterior já fechado (ex.: 'ontem' após as 05h). Deixe vazio para lançamentos atuais (entre 00h e 04h59 o sistema já conta automaticamente no dia anterior).",
+							},
 						},
 						"required": []string{"tipo", "quantidade", "unidade"},
 					},
@@ -1415,16 +1424,25 @@ func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[str
 		if qtd <= 0 {
 			return map[string]interface{}{"ok": false, "error": "quantidade inválida"}, false, ""
 		}
-		if err := saveThorRecord(tipo, qtd, unidade, "", userName); err != nil {
+		targetDate, _ := fc.Args["data"].(string)
+		if err := saveThorRecordAt(tipo, qtd, unidade, "", userName, targetDate); err != nil {
 			return map[string]interface{}{"ok": false, "error": err.Error()}, false, ""
 		}
+		diaRef := resolveThorTargetDate(targetDate)
 		comidaHoje, aguaHoje, _ := getThorTodayTotals()
-		return map[string]interface{}{
-			"ok":          true,
-			"registrado":  fmt.Sprintf("%.0f%s de %s", qtd, unidade, tipo),
-			"comida_hoje": comidaHoje,
-			"agua_hoje":   aguaHoje,
-		}, true, fmt.Sprintf("%.0f%s de %s", qtd, unidade, tipo)
+		res := map[string]interface{}{
+			"ok":             true,
+			"registrado":     fmt.Sprintf("%.0f%s de %s", qtd, unidade, tipo),
+			"dia_referencia": diaRef,
+			"comida_hoje":    comidaHoje,
+			"agua_hoje":      aguaHoje,
+		}
+		if diaRef != thorLogicalToday() {
+			comidaDia, aguaDia := getThorDateTotals(diaRef)
+			res["comida_dia"] = comidaDia
+			res["agua_dia"] = aguaDia
+		}
+		return res, true, fmt.Sprintf("%.0f%s de %s", qtd, unidade, tipo)
 
 	case "apagar_registro_pet":
 		var id int
@@ -2658,6 +2676,8 @@ func handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		"pet_name":            settings.PetName,
 		"pet_food_goal":       settings.PetFoodGoal,
 		"pet_water_goal":      settings.PetWaterGoal,
+		"pet_day_cutoff_hour": settings.PetDayCutoffHour,
+		"pet_logical_day":     thorLogicalToday(),
 		"admin_chat_id":       settings.AdminChatID,
 		"active_users":        activeCount,
 		"pending_users":       pendingCount,
@@ -2720,6 +2740,8 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			"pet_name":            settings.PetName,
 			"pet_food_goal":       settings.PetFoodGoal,
 			"pet_water_goal":      settings.PetWaterGoal,
+			"pet_day_cutoff_hour": settings.PetDayCutoffHour,
+			"pet_logical_day":     thorLogicalToday(),
 			"system_prompt":       settings.SystemPrompt,
 			"telegram_bot_token":  settings.TelegramBotToken,
 			"gemini_api_key":      settings.GeminiAPIKey,
@@ -2747,6 +2769,7 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			PetName           string  `json:"pet_name"`
 			PetFoodGoal       float64 `json:"pet_food_goal"`
 			PetWaterGoal      float64 `json:"pet_water_goal"`
+			PetDayCutoffHour  int     `json:"pet_day_cutoff_hour"`
 			SystemPrompt      string  `json:"system_prompt"`
 		}
 
@@ -2788,6 +2811,9 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if payload.PetWaterGoal > 0 {
 			settings.PetWaterGoal = payload.PetWaterGoal
+		}
+		if payload.PetDayCutoffHour >= 1 && payload.PetDayCutoffHour <= 11 {
+			settings.PetDayCutoffHour = payload.PetDayCutoffHour
 		}
 		if payload.SystemPrompt != "" {
 			settings.SystemPrompt = strings.TrimSpace(payload.SystemPrompt)

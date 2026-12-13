@@ -94,16 +94,74 @@ func nowLocalString() string {
 	return nowLocalTime().Format("2006-01-02 15:04:05")
 }
 
+func getPetDayCutoffHour() int {
+	settingsMu.RLock()
+	h := settings.PetDayCutoffHour
+	settingsMu.RUnlock()
+	if h < 1 || h > 11 {
+		return 5
+	}
+	return h
+}
+
+func thorLogicalDayAt(t time.Time, cutoffHour int) string {
+	if cutoffHour < 1 || cutoffHour > 11 {
+		cutoffHour = 5
+	}
+	return t.Add(-time.Duration(cutoffHour) * time.Hour).Format("2006-01-02")
+}
+
+func thorLogicalToday() string {
+	return thorLogicalDayAt(nowLocalTime(), getPetDayCutoffHour())
+}
+
+func thorLogicalYesterday() string {
+	cutoff := getPetDayCutoffHour()
+	return nowLocalTime().Add(-time.Duration(cutoff) * time.Hour).AddDate(0, 0, -1).Format("2006-01-02")
+}
+
+func thorDaySQLExpr() string {
+	return fmt.Sprintf("date(data_hora, '-%d hours')", getPetDayCutoffHour())
+}
+
+func formatBRDate(isoDate string) string {
+	if len(isoDate) >= 10 {
+		return isoDate[8:10] + "/" + isoDate[5:7]
+	}
+	return isoDate
+}
+
+func resolveThorTargetDate(targetDate string) string {
+	trimmed := strings.TrimSpace(targetDate)
+	if trimmed != "" {
+		if parsed, err := time.Parse("2006-01-02", trimmed); err == nil {
+			return parsed.Format("2006-01-02")
+		}
+	}
+	return thorLogicalToday()
+}
+
 func saveThorRecord(tipo string, qtd float64, unidade, obs, usuario string) error {
+	return saveThorRecordAt(tipo, qtd, unidade, obs, usuario, "")
+}
+
+func saveThorRecordAt(tipo string, qtd float64, unidade, obs, usuario, targetDate string) error {
 	if thorDB == nil {
 		return fmt.Errorf("banco thor.db não inicializado")
 	}
 	petName, _, _ := getPetSettings()
 
+	ts := nowLocalString()
+	diaHoje := thorLogicalToday()
+	diaRef := resolveThorTargetDate(targetDate)
+	if diaRef != diaHoje {
+		ts = diaRef + " 23:59:00"
+	}
+
 	thorDBMu.Lock()
 	_, err := thorDB.Exec(
 		`INSERT INTO registros_thor (data_hora, tipo, quantidade, unidade, observacao, registrado_por, pet) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		nowLocalString(), tipo, qtd, unidade, "", usuario, petName,
+		ts, tipo, qtd, unidade, obs, usuario, petName,
 	)
 	thorDBMu.Unlock()
 
@@ -111,7 +169,7 @@ func saveThorRecord(tipo string, qtd float64, unidade, obs, usuario string) erro
 		return err
 	}
 
-	addLog("HA", fmt.Sprintf("%s registrado: %.0f%s de %s (%s)", petName, qtd, unidade, tipo, usuario))
+	addLog("HA", fmt.Sprintf("%s registrado: %.0f%s de %s (%s | dia %s)", petName, qtd, unidade, tipo, usuario, formatBRDate(diaRef)))
 	updateThorSensors()
 	return nil
 }
@@ -144,22 +202,24 @@ func deleteLastTodayThorRecord() (int, string, float64, string, error) {
 	if thorDB == nil {
 		return 0, "", 0, "", fmt.Errorf("banco thor.db não inicializado")
 	}
-	hoje := nowLocalString()[:10]
+	hoje := thorLogicalToday()
+	dayExpr := thorDaySQLExpr()
 
 	thorDBMu.Lock()
 	var id int
 	var tipo, unidade string
 	var qtd float64
-	err := thorDB.QueryRow(`
+	query := fmt.Sprintf(`
 		SELECT id, tipo, quantidade, unidade
 		FROM registros_thor
-		WHERE substr(data_hora, 1, 10) = ?
+		WHERE %s = ?
 		ORDER BY id DESC
 		LIMIT 1
-	`, hoje).Scan(&id, &tipo, &qtd, &unidade)
+	`, dayExpr)
+	err := thorDB.QueryRow(query, hoje).Scan(&id, &tipo, &qtd, &unidade)
 	if err != nil {
 		thorDBMu.Unlock()
-		return 0, "", 0, "", fmt.Errorf("nenhum registro de hoje encontrado para desfazer")
+		return 0, "", 0, "", fmt.Errorf("nenhum registro de hoje (%s) encontrado para desfazer", formatBRDate(hoje))
 	}
 	_, delErr := thorDB.Exec(`DELETE FROM registros_thor WHERE id = ?`, id)
 	thorDBMu.Unlock()
@@ -169,7 +229,7 @@ func deleteLastTodayThorRecord() (int, string, float64, string, error) {
 	}
 
 	petName, _, _ := getPetSettings()
-	addLog("HA", fmt.Sprintf("%s último registro de hoje (#%d: %.0f%s %s) desfeito", petName, id, qtd, unidade, tipo))
+	addLog("HA", fmt.Sprintf("%s último registro do dia %s (#%d: %.0f%s %s) desfeito", petName, formatBRDate(hoje), id, qtd, unidade, tipo))
 	updateThorSensors()
 	return id, tipo, qtd, unidade, nil
 }
@@ -178,12 +238,13 @@ func getThorDateTotals(dateStr string) (comidaTotal float64, aguaTotal float64) 
 	if thorDB == nil {
 		return 0, 0
 	}
+	dayExpr := thorDaySQLExpr()
 
 	thorDBMu.Lock()
 	defer thorDBMu.Unlock()
 
-	_ = thorDB.QueryRow(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'comida' AND substr(data_hora, 1, 10) = ?`, dateStr).Scan(&comidaTotal)
-	_ = thorDB.QueryRow(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'agua' AND substr(data_hora, 1, 10) = ?`, dateStr).Scan(&aguaTotal)
+	_ = thorDB.QueryRow(fmt.Sprintf(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'comida' AND %s = ?`, dayExpr), dateStr).Scan(&comidaTotal)
+	_ = thorDB.QueryRow(fmt.Sprintf(`SELECT COALESCE(SUM(quantidade), 0) FROM registros_thor WHERE tipo = 'agua' AND %s = ?`, dayExpr), dateStr).Scan(&aguaTotal)
 
 	return comidaTotal, aguaTotal
 }
@@ -192,7 +253,7 @@ func getThorTodayTotals() (comidaTotal float64, aguaTotal float64, ultimoRegistr
 	if thorDB == nil {
 		return 0, 0, ""
 	}
-	hoje := nowLocalString()[:10]
+	hoje := thorLogicalToday()
 	comidaTotal, aguaTotal = getThorDateTotals(hoje)
 
 	thorDBMu.Lock()
@@ -214,31 +275,33 @@ func getThorTypeStats(tipo string) thorTipoStats {
 	if thorDB == nil {
 		return st
 	}
-	hoje := nowLocalString()[:10]
+	hoje := thorLogicalToday()
+	dayExpr := thorDaySQLExpr()
 
 	thorDBMu.Lock()
 	defer thorDBMu.Unlock()
 
-	_ = thorDB.QueryRow(`SELECT COUNT(*) FROM registros_thor WHERE tipo = ? AND substr(data_hora, 1, 10) = ?`, tipo, hoje).Scan(&st.lancamentos)
+	_ = thorDB.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM registros_thor WHERE tipo = ? AND %s = ?`, dayExpr), tipo, hoje).Scan(&st.lancamentos)
 	_ = thorDB.QueryRow(`SELECT COALESCE(data_hora || ' (' || printf('%.0f', quantidade) || unidade || ')', '') FROM registros_thor WHERE tipo = ? ORDER BY id DESC LIMIT 1`, tipo).Scan(&st.ultimoRegistro)
-	_ = thorDB.QueryRow(`SELECT COALESCE(substr(data_hora, 12, 5), '') FROM registros_thor WHERE tipo = ? AND substr(data_hora, 1, 10) = ? ORDER BY id DESC LIMIT 1`, tipo, hoje).Scan(&st.ultimoHorario)
+	_ = thorDB.QueryRow(fmt.Sprintf(`SELECT COALESCE(substr(data_hora, 12, 5), '') FROM registros_thor WHERE tipo = ? AND %s = ? ORDER BY id DESC LIMIT 1`, dayExpr), tipo, hoje).Scan(&st.ultimoHorario)
 
 	return st
 }
 
-// Lista todos os registros individuais de uma data com ID e horário (HH:MM)
+// Lista todos os registros individuais de uma data lógica com ID e horário (HH:MM)
 func getThorDateDetails(dateStr string) string {
 	if thorDB == nil {
 		return ""
 	}
+	dayExpr := thorDaySQLExpr()
 
 	thorDBMu.Lock()
-	rows, err := thorDB.Query(`
+	rows, err := thorDB.Query(fmt.Sprintf(`
 		SELECT id, substr(data_hora, 12, 5) AS hora, tipo, quantidade, unidade
 		FROM registros_thor
-		WHERE substr(data_hora, 1, 10) = ?
+		WHERE %s = ?
 		ORDER BY id ASC
-	`, dateStr)
+	`, dayExpr), dateStr)
 	if err != nil {
 		thorDBMu.Unlock()
 		return ""
@@ -262,9 +325,9 @@ func getThorDateDetails(dateStr string) string {
 	return sb.String()
 }
 
-// Lista todos os registros individuais de hoje com ID e horário (HH:MM)
+// Lista todos os registros individuais do dia lógico vigente com ID e horário (HH:MM)
 func getThorTodayDetails() string {
-	return getThorDateDetails(nowLocalString()[:10])
+	return getThorDateDetails(thorLogicalToday())
 }
 
 type thorDiaResumo struct {
@@ -275,22 +338,24 @@ type thorDiaResumo struct {
 
 func queryThorLast7Days() ([]thorDiaResumo, float64, float64) {
 	if thorDB == nil {
-		return nil, 0, 0
+		return []thorDiaResumo{}, 0, 0
 	}
 
-	dataCorte := nowLocalTime().AddDate(0, 0, -6).Format("2006-01-02")
+	cutoff := getPetDayCutoffHour()
+	dataCorte := nowLocalTime().Add(-time.Duration(cutoff) * time.Hour).AddDate(0, 0, -6).Format("2006-01-02")
+	dayExpr := fmt.Sprintf("date(data_hora, '-%d hours')", cutoff)
 
 	thorDBMu.Lock()
-	rows, err := thorDB.Query(`
-		SELECT substr(data_hora, 1, 10) AS dia, tipo, COALESCE(SUM(quantidade), 0)
+	rows, err := thorDB.Query(fmt.Sprintf(`
+		SELECT %s AS dia, tipo, COALESCE(SUM(quantidade), 0)
 		FROM registros_thor
-		WHERE substr(data_hora, 1, 10) >= ?
+		WHERE %s >= ?
 		GROUP BY dia, tipo
 		ORDER BY dia ASC
-	`, dataCorte)
+	`, dayExpr, dayExpr), dataCorte)
 	if err != nil {
 		thorDBMu.Unlock()
-		return nil, 0, 0
+		return []thorDiaResumo{}, 0, 0
 	}
 	defer rows.Close()
 
@@ -317,7 +382,7 @@ func queryThorLast7Days() ([]thorDiaResumo, float64, float64) {
 	}
 	thorDBMu.Unlock()
 
-	var lista []thorDiaResumo
+	lista := make([]thorDiaResumo, 0, len(diasOrdenados))
 	for _, d := range diasOrdenados {
 		lista = append(lista, *porDia[d])
 	}
@@ -343,16 +408,18 @@ func getThorWeeklySummary() string {
 }
 
 func buildThorSummaryBlock() string {
+	hoje := thorLogicalToday()
+	cutoff := getPetDayCutoffHour()
 	comidaHoje, aguaHoje, _ := getThorTodayTotals()
 	detalhesHoje := getThorTodayDetails()
 	var sb strings.Builder
-	sb.WriteString("📋 **Resumo atualizado de hoje:**\n")
+	sb.WriteString(fmt.Sprintf("📋 **Resumo atualizado do dia %s (virada às %02dh):**\n", formatBRDate(hoje), cutoff))
 	if detalhesHoje != "" {
 		sb.WriteString(detalhesHoje)
 	} else {
-		sb.WriteString("• Nenhum registro hoje.\n")
+		sb.WriteString("• Nenhum registro neste dia ainda.\n")
 	}
-	sb.WriteString(fmt.Sprintf("**Total real de hoje:** %.0fg de comida | %.0fml de água", comidaHoje, aguaHoje))
+	sb.WriteString(fmt.Sprintf("**Total do dia %s:** %.0fg de comida | %.0fml de água", formatBRDate(hoje), comidaHoje, aguaHoje))
 	return sb.String()
 }
 
@@ -411,33 +478,34 @@ func tryQuickThorShorthand(text, userName string) (spoken string, summary string
 func formatThorDirectReport() string {
 	petName, _, _ := getPetSettings()
 	now := nowLocalTime()
-	hoje := now.Format("2006-01-02")
-	ontem := now.AddDate(0, 0, -1).Format("2006-01-02")
+	cutoff := getPetDayCutoffHour()
+	hoje := thorLogicalToday()
+	ontem := thorLogicalYesterday()
 	comidaHoje, aguaHoje, _ := getThorTodayTotals()
 	detalhesHoje := getThorTodayDetails()
 	dias, totalComida, totalAgua := queryThorLast7Days()
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("🐶 <b>Relatório do %s (Banco SQLite)</b>\n\n", petName))
-	if now.Hour() < 6 && comidaHoje == 0 && aguaHoje == 0 {
+	if now.Hour() >= cutoff && now.Hour() < cutoff+3 && comidaHoje == 0 && aguaHoje == 0 {
 		comidaOntem, aguaOntem := getThorDateTotals(ontem)
 		detalhesOntem := getThorDateDetails(ontem)
-		sb.WriteString(fmt.Sprintf("🌙 <b>Ontem (%s — último dia fechado):</b>\n", ontem))
+		sb.WriteString(fmt.Sprintf("🌙 <b>Dia anterior (%s — último dia fechado):</b>\n", ontem))
 		if detalhesOntem != "" {
 			sb.WriteString(detalhesOntem)
 		} else {
-			sb.WriteString("• Nenhum registro ontem.\n")
+			sb.WriteString("• Nenhum registro no dia anterior.\n")
 		}
-		sb.WriteString(fmt.Sprintf("➡️ <b>Total de ontem:</b> %.0fg comida | %.0fml água\n", comidaOntem, aguaOntem))
-		sb.WriteString(fmt.Sprintf("\n📅 <b>Hoje (%s):</b> 0g comida | 0ml água (dia recém começou)\n", hoje))
+		sb.WriteString(fmt.Sprintf("➡️ <b>Total de %s:</b> %.0fg comida | %.0fml água\n", ontem, comidaOntem, aguaOntem))
+		sb.WriteString(fmt.Sprintf("\n📅 <b>Dia vigente (%s — virada às %02dh):</b> 0g comida | 0ml água (dia recém virou)\n", hoje, cutoff))
 	} else {
-		sb.WriteString(fmt.Sprintf("📅 <b>Hoje (%s):</b>\n", hoje))
+		sb.WriteString(fmt.Sprintf("📅 <b>Dia vigente (%s — virada às %02dh):</b>\n", hoje, cutoff))
 		if detalhesHoje != "" {
 			sb.WriteString(detalhesHoje)
 		} else {
-			sb.WriteString("• Nenhum registro hoje ainda.\n")
+			sb.WriteString("• Nenhum registro no dia vigente ainda.\n")
 		}
-		sb.WriteString(fmt.Sprintf("➡️ <b>Total de hoje:</b> %.0fg comida | %.0fml água\n", comidaHoje, aguaHoje))
+		sb.WriteString(fmt.Sprintf("➡️ <b>Total do dia %s:</b> %.0fg comida | %.0fml água\n", formatBRDate(hoje), comidaHoje, aguaHoje))
 	}
 
 	qtdDias := len(dias)
@@ -476,6 +544,8 @@ func updateThorSensors() {
 	}
 
 	petName, foodGoal, waterGoal := getPetSettings()
+	hoje := thorLogicalToday()
+	cutoff := getPetDayCutoffHour()
 	comida, agua, _ := getThorTodayTotals()
 	comidaStats := getThorTypeStats("comida")
 	aguaStats := getThorTypeStats("agua")
@@ -491,10 +561,10 @@ func updateThorSensors() {
 	detalhes := getThorTodayDetails()
 	extratoText := detalhes
 	if extratoText == "" {
-		extratoText = "• Nenhum registro hoje ainda."
+		extratoText = fmt.Sprintf("• Nenhum registro no dia %s ainda.", formatBRDate(hoje))
 	}
-	extratoMarkdown := fmt.Sprintf("%s\n**Total de hoje:** %.0fg comida · %.0fml água\n**Média (7d):** %.1fg/dia · %.1fml/dia",
-		strings.TrimSpace(extratoText), comida, agua, mediaComida, mediaAgua)
+	extratoMarkdown := fmt.Sprintf("**Dia %s (virada às %02dh)**\n%s\n**Total do dia %s:** %.0fg comida · %.0fml água\n**Média (7d):** %.1fg/dia · %.1fml/dia",
+		formatBRDate(hoje), cutoff, strings.TrimSpace(extratoText), formatBRDate(hoje), comida, agua, mediaComida, mediaAgua)
 
 	postState := func(entityID string, value float64, unit, friendly, icon string, goal float64, stats thorTipoStats, media7d float64) {
 		pct := 0.0
@@ -515,6 +585,9 @@ func updateThorSensors() {
 				"meta_diaria":         goal,
 				"percentual_meta":     pct,
 				"media_7d":            media7d,
+				"dia_referencia":      hoje,
+				"virada_dia":          fmt.Sprintf("%02d:00", cutoff),
+				"dias_7d":             dias,
 				"extrato_hoje":        extratoMarkdown,
 			},
 		}
@@ -541,8 +614,9 @@ func buildThorContext() string {
 	}
 	petName, foodGoal, waterGoal := getPetSettings()
 	now := nowLocalTime()
-	hoje := now.Format("2006-01-02")
-	ontem := now.AddDate(0, 0, -1).Format("2006-01-02")
+	cutoff := getPetDayCutoffHour()
+	hoje := thorLogicalToday()
+	ontem := thorLogicalYesterday()
 	comida, agua, _ := getThorTodayTotals()
 	comidaOntem, aguaOntem := getThorDateTotals(ontem)
 	detalhesHoje := getThorTodayDetails()
@@ -550,23 +624,24 @@ func buildThorContext() string {
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("\n\nCONTROLE DE ALIMENTAÇÃO DO PET %s (FONTE OFICIAL SQLITE):\n", strings.ToUpper(petName)))
-	if now.Hour() < 6 && comida == 0 && agua == 0 {
-		sb.WriteString(fmt.Sprintf("- ATENÇÃO (MADRUGADA / TARDE DA NOITE): Agora são %02d:%02d e o dia de hoje (%s) recém começou e está zerado (0g/0ml). Se o usuário perguntar quanto o %s comeu ou bebeu, responda de forma RESUMIDA com o fechamento do dia anterior (ontem, %s: %.0fg de comida e %.0fml de água), mencionando apenas de passagem que hoje ainda não há registros.\n", now.Hour(), now.Minute(), hoje, petName, ontem, comidaOntem, aguaOntem))
+	sb.WriteString(fmt.Sprintf("- REGRA DA VIRADA DO DIA: O dia alimentar do %s NÃO vira à meia-noite — ele vira às %02d:00 da manhã. Portanto, refeições registradas entre 00:00 e %02d:59 pertencem AUTOMATICAMENTE ao dia anterior (%s agora neste momento). Horário local atual: %02d:%02d.\n", petName, cutoff, cutoff-1, hoje, now.Hour(), now.Minute()))
+	if now.Hour() >= cutoff && now.Hour() < cutoff+3 && comida == 0 && agua == 0 {
+		sb.WriteString(fmt.Sprintf("- ATENÇÃO (INÍCIO DE MANHÃ APÓS VIRADA DAS %02dh): O novo dia vigente (%s) acabou de virar e está zerado (0g/0ml). Se o usuário perguntar quanto o %s comeu/bebeu sem especificar, resuma o fechamento do dia anterior (%s: %.0fg de comida e %.0fml de água).\n", cutoff, hoje, petName, ontem, comidaOntem, aguaOntem))
 		if detalhesOntem := getThorDateDetails(ontem); detalhesOntem != "" {
-			sb.WriteString(fmt.Sprintf("- Registros individuais de ontem (%s):\n", ontem))
+			sb.WriteString(fmt.Sprintf("- Registros individuais de %s:\n", ontem))
 			sb.WriteString(detalhesOntem)
 		}
 	}
-	sb.WriteString(fmt.Sprintf("- Hoje (%s) total acumulado até este segundo: %.0fg de comida (meta %.0fg) | %.0fml de água (meta %.0fml)\n", hoje, comida, foodGoal, agua, waterGoal))
-	sb.WriteString(fmt.Sprintf("- Ontem (%s) fechamento: %.0fg de comida | %.0fml de água\n", ontem, comidaOntem, aguaOntem))
+	sb.WriteString(fmt.Sprintf("- Dia alimentar vigente (%s, até este segundo): %.0fg de comida (meta %.0fg) | %.0fml de água (meta %.0fml)\n", hoje, comida, foodGoal, agua, waterGoal))
+	sb.WriteString(fmt.Sprintf("- Dia alimentar anterior fechado (%s): %.0fg de comida | %.0fml de água\n", ontem, comidaOntem, aguaOntem))
 	if detalhesHoje != "" {
-		sb.WriteString("- Registros individuais de hoje com [#ID] e horários:\n")
+		sb.WriteString(fmt.Sprintf("- Registros individuais do dia vigente (%s) com [#ID] e horários:\n", hoje))
 		sb.WriteString(detalhesHoje)
 	}
 	sb.WriteString(resumoSemanal)
-	sb.WriteString(fmt.Sprintf("- REGRA 1 (NOVO REGISTRO): O %s só come um único tipo de comida — comida é sempre apenas 'comida' (sem distinguir ração/patê/petisco) e água é sempre apenas 'agua'. Sempre que o usuário informar que o %s comeu ou bebeu água, chame registrar_consumo_pet(tipo, quantidade, unidade) com observacao vazia (ou inclua [[THOR_LOG:tipo:quantidade:unidade:]] caso esteja em modelo sem tools) e confirme APENAS o que acabou de ser dado.\n", petName, petName))
+	sb.WriteString(fmt.Sprintf("- REGRA 1 (NOVO REGISTRO / RETROATIVO): O %s só come um único tipo de comida — comida é sempre apenas 'comida' (sem distinguir ração/patê/petisco) e água é sempre apenas 'agua'. Sempre que o usuário informar que o %s comeu ou bebeu água, chame registrar_consumo_pet(tipo, quantidade, unidade) com observacao vazia. Deixe 'data' VAZIO para lançamentos normais (inclusive de madrugada entre 00:00 e %02d:59, pois o sistema já contabiliza automaticamente no dia %s!). Só passe data='YYYY-MM-DD' se o usuário pedir EXPLICITAMENTE para lançar retroativamente em um dia anterior já fechado (ex.: 'ontem', %s, após já ter virado às %02dh).\n", petName, petName, cutoff-1, hoje, ontem, cutoff))
 	sb.WriteString("- REGRA 2 (APAGAR REGISTRO): Se o usuário pedir para apagar/desconsiderar um lançamento errado, chame apagar_registro_pet(id) usando o [#ID] exato da lista acima (ou [[THOR_DEL:ID]]).\n")
-	sb.WriteString("- REGRA 3 (CONSULTA): Se apenas perguntar como foi hoje ou a semana, responda usando EXATAMENTE os números e horários da lista acima (lembrando da regra da madrugada caso hoje recém tenha começado zerado).\n")
+	sb.WriteString("- REGRA 3 (CONSULTA): Se apenas perguntar como foi hoje/janta ou a semana, responda usando EXATAMENTE os números e horários do dia vigente/anterior acima.\n")
 	return sb.String()
 }
 
@@ -626,6 +701,7 @@ func handleThorLogAPI(w http.ResponseWriter, r *http.Request) {
 		Unidade    string  `json:"unidade"`
 		Observacao string  `json:"observacao"`
 		Usuario    string  `json:"usuario"`
+		Data       string  `json:"data"`
 		Notify     *bool   `json:"notify"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -656,12 +732,18 @@ func handleThorLogAPI(w http.ResponseWriter, r *http.Request) {
 		usuario = "Painel HA"
 	}
 
-	if err := saveThorRecord(tipo, req.Quantidade, unidade, req.Observacao, usuario); err != nil {
+	if err := saveThorRecordAt(tipo, req.Quantidade, unidade, req.Observacao, usuario, req.Data); err != nil {
 		http.Error(w, fmt.Sprintf(`{"error":"%v"}`, err), http.StatusInternalServerError)
 		return
 	}
 
+	diaHoje := thorLogicalToday()
+	diaRef := resolveThorTargetDate(req.Data)
 	comidaHoje, aguaHoje, _ := getThorTodayTotals()
+	comidaDia, aguaDia := comidaHoje, aguaHoje
+	if diaRef != diaHoje {
+		comidaDia, aguaDia = getThorDateTotals(diaRef)
+	}
 	petName, _, _ := getPetSettings()
 
 	shouldNotify := true
@@ -675,15 +757,24 @@ func handleThorLogAPI(w http.ResponseWriter, r *http.Request) {
 			emoji = "💧"
 			tipoLabel = "água"
 		}
-		msg := fmt.Sprintf("%s **+%0.f%s de %s** anotados pro **%s** via *%s*!\n📊 Hoje: **%.0fg comida** · **%.0fml água**",
-			emoji, req.Quantidade, unidade, tipoLabel, petName, usuario, comidaHoje, aguaHoje)
+		var msg string
+		if diaRef != diaHoje {
+			msg = fmt.Sprintf("%s **+%0.f%s de %s** anotados retroativamente pro **%s** no **dia %s** (via *%s*)!\n📊 Total do dia %s: **%.0fg comida** · **%.0fml água**",
+				emoji, req.Quantidade, unidade, tipoLabel, petName, formatBRDate(diaRef), usuario, formatBRDate(diaRef), comidaDia, aguaDia)
+		} else {
+			msg = fmt.Sprintf("%s **+%0.f%s de %s** anotados pro **%s** via *%s* (**dia %s**)!\n📊 Dia %s: **%.0fg comida** · **%.0fml água**",
+				emoji, req.Quantidade, unidade, tipoLabel, petName, usuario, formatBRDate(diaRef), formatBRDate(diaRef), comidaHoje, aguaHoje)
+		}
 		_, _ = sendNotificationToTargets("todos", msg)
 	}
 
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":     true,
-		"comida_hoje": comidaHoje,
-		"agua_hoje":   aguaHoje,
+		"success":        true,
+		"dia_referencia": diaRef,
+		"comida_hoje":    comidaHoje,
+		"agua_hoje":      aguaHoje,
+		"comida_dia":     comidaDia,
+		"agua_dia":       aguaDia,
 	})
 }
 
@@ -706,6 +797,7 @@ func handleThorUndoAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	diaHoje := thorLogicalToday()
 	comidaHoje, aguaHoje, _ := getThorTodayTotals()
 	petName, _, _ := getPetSettings()
 	shouldNotify := true
@@ -713,34 +805,39 @@ func handleThorUndoAPI(w http.ResponseWriter, r *http.Request) {
 		shouldNotify = *req.Notify
 	}
 	if shouldNotify {
-		msg := fmt.Sprintf("↩️ Desfeito o último registro do **%s** (**#%d**: %.0f%s de %s).\n📊 Hoje: **%.0fg comida** · **%.0fml água**",
-			petName, id, qtd, unidade, tipo, comidaHoje, aguaHoje)
+		msg := fmt.Sprintf("↩️ Desfeito o último registro do **%s** (**#%d**: %.0f%s de %s — dia %s).\n📊 Dia %s: **%.0fg comida** · **%.0fml água**",
+			petName, id, qtd, unidade, tipo, formatBRDate(diaHoje), formatBRDate(diaHoje), comidaHoje, aguaHoje)
 		_, _ = sendNotificationToTargets("todos", msg)
 	}
 
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":     true,
-		"deleted_id":  id,
-		"comida_hoje": comidaHoje,
-		"agua_hoje":   aguaHoje,
+		"success":        true,
+		"deleted_id":     id,
+		"dia_referencia": diaHoje,
+		"comida_hoje":    comidaHoje,
+		"agua_hoje":      aguaHoje,
 	})
 }
 
 func handleThorSummaryAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	petName, foodGoal, waterGoal := getPetSettings()
+	diaHoje := thorLogicalToday()
+	cutoff := getPetDayCutoffHour()
 	comidaHoje, aguaHoje, ultimo := getThorTodayTotals()
 	dias, totalComida, totalAgua := queryThorLast7Days()
 
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"pet":         petName,
-		"food_goal":   foodGoal,
-		"water_goal":  waterGoal,
-		"comida_hoje": comidaHoje,
-		"agua_hoje":   aguaHoje,
-		"ultimo":      ultimo,
-		"extrato":     getThorTodayDetails(),
-		"dias_7d":     dias,
-		"total_7d":    map[string]float64{"comida": totalComida, "agua": totalAgua},
+		"pet":             petName,
+		"food_goal":       foodGoal,
+		"water_goal":      waterGoal,
+		"dia_referencia":  diaHoje,
+		"virada_dia_hora": cutoff,
+		"comida_hoje":     comidaHoje,
+		"agua_hoje":       aguaHoje,
+		"ultimo":          ultimo,
+		"extrato":         getThorTodayDetails(),
+		"dias_7d":         dias,
+		"total_7d":        map[string]float64{"comida": totalComida, "agua": totalAgua},
 	})
 }
