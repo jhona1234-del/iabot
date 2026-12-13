@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
@@ -19,14 +20,88 @@ const (
 )
 
 var (
-	mdz16Mu            sync.Mutex
-	mdz16RadioURL      string
-	mdz16RadioCancel   context.CancelFunc
-	mdz16RadioStreamID uint64
-	mdz16TTSWav        []byte
-	mdz16TTSMp3        []byte
-	mdz16LastAction    time.Time
+	mdz16Mu             sync.Mutex
+	mdz16RadioURL       string
+	mdz16RadioCancels   = make(map[string]context.CancelFunc)
+	mdz16RadioStreamIDs = make(map[string]uint64)
+	mdz16TTSWav         []byte
+	mdz16TTSMp3         []byte
+	mdz16LastAction     time.Time
 )
+
+var audioTargetOptions = []string{
+	"Caixa Xiaomi",
+	"Banheiro (Nest)",
+	"TV do Quarto",
+	"TV da Sala",
+	"Caixa + Banheiro",
+	"Todas",
+	"Alexa (Echo Dot)",
+	"Todas + Alexa",
+}
+
+func cancelRadioStreamLocked(playerKey string) {
+	if cancel, ok := mdz16RadioCancels[playerKey]; ok && cancel != nil {
+		cancel()
+	}
+	delete(mdz16RadioCancels, playerKey)
+}
+
+func cancelAllRadioStreamsLocked() {
+	for k, cancel := range mdz16RadioCancels {
+		if cancel != nil {
+			cancel()
+		}
+		delete(mdz16RadioCancels, k)
+	}
+}
+
+func resolveAudioTargets(destino string) (players []string, includeAlexa bool) {
+	low := strings.ToLower(strings.TrimSpace(destino))
+	switch low {
+	case "", "caixa xiaomi", "caixa", "xiaomi", "mdz16", "sala":
+		return []string{"media_player.caixa_xiaomi"}, false
+	case "banheiro (nest)", "banheiro", "nest", "google nest", "google_nest":
+		return []string{"media_player.google_nest"}, false
+	case "tv do quarto", "tv quarto", "quarto", "smart_tv":
+		return []string{"media_player.smart_tv"}, false
+	case "tv da sala", "tv sala":
+		return []string{"media_player.tv_sala"}, false
+	case "caixa + banheiro", "sala + banheiro", "sala e banheiro", "junto", "sincronizado":
+		return []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, false
+	case "todas", "tudo", "casa", "todas (caixa + nest + tv quarto)":
+		return []string{"media_player.caixa_xiaomi", "media_player.google_nest", "media_player.smart_tv"}, false
+	case "alexa (echo dot)", "alexa", "echo", "echo dot", "echos":
+		return nil, true
+	case "todas + alexa", "todas + alexa (avisos)":
+		return []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, true
+	default:
+		if strings.HasPrefix(low, "media_player.") {
+			return []string{strings.TrimSpace(destino)}, false
+		}
+		return []string{"media_player.caixa_xiaomi"}, false
+	}
+}
+
+func discoverAlexaPlayers() []string {
+	states := getHAEntities()
+	var found []string
+	for _, st := range states {
+		if !strings.HasPrefix(st.EntityID, "media_player.") {
+			continue
+		}
+		if strings.EqualFold(st.State, "unavailable") {
+			continue
+		}
+		low := strings.ToLower(st.EntityID)
+		_, hasLastCalled := st.Attributes["last_called"]
+		_, hasBT := st.Attributes["bluetooth_list"]
+		if hasLastCalled || hasBT || strings.Contains(low, "echo") || strings.Contains(low, "alexa") {
+			found = append(found, st.EntityID)
+		}
+	}
+	return found
+}
 
 type MDZ16RadioFavorite struct {
 	Name string `json:"name"`
@@ -147,93 +222,254 @@ func convertWavToOgg(wavBytes []byte) ([]byte, error) {
 }
 
 func speakTextOnMDZ16(text string) (int, error) {
+	return speakTextOnTarget(text, "")
+}
+
+func speakTextOnTarget(text, destino string) (int, error) {
 	clean := strings.TrimSpace(reTranscricao.ReplaceAllString(text, ""))
 	if clean == "" {
-		return 0, fmt.Errorf("texto vazio para falar na MDZ-16")
+		return 0, fmt.Errorf("texto vazio para falar na saída de áudio")
 	}
 
-	rawAudio, err := generateTTSAudio(clean)
-	if err != nil {
-		return 0, fmt.Errorf("erro TTS: %w", err)
-	}
-
-	mp3Bytes, err := convertAudioToMDZ16Mp3(rawAudio)
-	if err != nil {
-		return 0, err
-	}
+	players, includeAlexa := resolveAudioTargets(destino)
+	var mp3Bytes []byte
 
 	mdz16Mu.Lock()
-	if mdz16RadioCancel != nil {
-		mdz16RadioCancel()
-		mdz16RadioCancel = nil
-	}
-	mdz16TTSMp3 = mp3Bytes
 	mdz16LastAction = time.Now()
 	mdz16Mu.Unlock()
 
-	ttsURL := fmt.Sprintf("%s/api/mdz16/tts.mp3?t=%d", haLocalBaseURL, time.Now().UnixMilli())
-	err = callHAService("media_player", "play_media", map[string]interface{}{
-		"entity_id":          mdz16MediaPlayerEntity,
-		"media_content_id":   ttsURL,
-		"media_content_type": "music",
-		"extra": map[string]interface{}{
-			"title": "Herbie",
-		},
-	})
-	if err != nil {
-		return len(mp3Bytes), fmt.Errorf("falha ao tocar TTS via DLNA na MDZ-16: %w", err)
+	if len(players) > 0 {
+		rawAudio, err := generateTTSAudio(clean)
+		if err != nil {
+			return 0, fmt.Errorf("erro TTS: %w", err)
+		}
+
+		mp3Bytes, err = convertAudioToMDZ16Mp3(rawAudio)
+		if err != nil {
+			return 0, err
+		}
+
+		mdz16Mu.Lock()
+		for _, p := range players {
+			cancelRadioStreamLocked(p)
+		}
+		mdz16TTSMp3 = mp3Bytes
+		mdz16LastAction = time.Now()
+		mdz16Mu.Unlock()
+
+		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		var errs []string
+		successCount := 0
+		ts := time.Now().UnixMilli()
+
+		for _, p := range players {
+			wg.Add(1)
+			go func(player string) {
+				defer wg.Done()
+				ttsURL := fmt.Sprintf("%s/api/mdz16/tts.mp3?player=%s&t=%d", haLocalBaseURL, url.QueryEscape(player), ts)
+				err := callHAService("media_player", "play_media", map[string]interface{}{
+					"entity_id":          player,
+					"media_content_id":   ttsURL,
+					"media_content_type": "music",
+					"extra": map[string]interface{}{
+						"title": "Herbie",
+					},
+				})
+				errMu.Lock()
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", player, err))
+				} else {
+					successCount++
+				}
+				errMu.Unlock()
+			}(p)
+		}
+		wg.Wait()
+
+		if len(errs) > 0 {
+			addLog("WARN", fmt.Sprintf("TTS parcial no Centro de Áudio (%d/%d ok): %s", successCount, len(players), strings.Join(errs, "; ")))
+		}
+		if successCount == 0 && !includeAlexa {
+			return len(mp3Bytes), fmt.Errorf("falha ao tocar TTS em %s: %s", strings.Join(players, ", "), strings.Join(errs, "; "))
+		}
 	}
+
+	if includeAlexa {
+		alexaTargets := discoverAlexaPlayers()
+		if len(alexaTargets) == 0 {
+			msg := "Nenhuma Echo Dot encontrada ainda. Finalize o login da Amazon em Configurações -> Dispositivos e Serviços -> Alexa Media Player no HA."
+			if len(players) == 0 {
+				return 0, fmt.Errorf("%s", msg)
+			}
+			addLog("WARN", msg)
+		} else {
+			if err := callHAService("notify", "alexa_media", map[string]interface{}{
+				"target":  alexaTargets,
+				"message": clean,
+				"data":    map[string]interface{}{"type": "announce"},
+			}); err != nil {
+				addLog("WARN", fmt.Sprintf("Falha ao enviar aviso Alexa (%v): %v", alexaTargets, err))
+				if len(players) == 0 {
+					return 0, fmt.Errorf("falha ao anunciar na Alexa: %w", err)
+				}
+			} else {
+				addLog("VOICE", fmt.Sprintf("Aviso enviado para Alexa (%v): %s", alexaTargets, clean))
+			}
+		}
+	}
+
 	return len(mp3Bytes), nil
 }
 
 func startRadioOnMDZ16(targetURL string) error {
+	return startRadioOnTarget(targetURL, "")
+}
+
+func startRadioOnTarget(targetURL, destino string) error {
 	targetURL = strings.TrimSpace(targetURL)
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 		return fmt.Errorf("URL inválida: precisa começar com http:// ou https://")
 	}
 
+	players, includeAlexa := resolveAudioTargets(destino)
+	if len(players) == 0 && includeAlexa {
+		return fmt.Errorf("Echo Dot (Alexa) não aceita streaming de URL local/DLNA — use a Alexa para avisos/voz do Herbie e escolha Caixa Xiaomi, Banheiro (Nest) ou TVs para rádios")
+	}
+
 	mdz16Mu.Lock()
-	if mdz16RadioCancel != nil {
-		mdz16RadioCancel()
-		mdz16RadioCancel = nil
+	for _, p := range players {
+		cancelRadioStreamLocked(p)
 	}
 	mdz16RadioURL = targetURL
 	mdz16LastAction = time.Now()
 	mdz16Mu.Unlock()
 
-	proxyURL := fmt.Sprintf("%s/api/mdz16/radio.mp3?t=%d", haLocalBaseURL, time.Now().UnixMilli())
-	err := callHAService("media_player", "play_media", map[string]interface{}{
-		"entity_id":          mdz16MediaPlayerEntity,
-		"media_content_id":   proxyURL,
-		"media_content_type": "music",
-		"extra": map[string]interface{}{
-			"title": "Rádio Web",
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("falha ao iniciar rádio via DLNA na MDZ-16: %w", err)
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var errs []string
+	successCount := 0
+	ts := time.Now().UnixMilli()
+
+	for _, p := range players {
+		wg.Add(1)
+		go func(player string) {
+			defer wg.Done()
+			proxyURL := fmt.Sprintf("%s/api/mdz16/radio.mp3?player=%s&t=%d", haLocalBaseURL, url.QueryEscape(player), ts)
+			err := callHAService("media_player", "play_media", map[string]interface{}{
+				"entity_id":          player,
+				"media_content_id":   proxyURL,
+				"media_content_type": "music",
+				"extra": map[string]interface{}{
+					"title": "Rádio Web",
+				},
+			})
+			errMu.Lock()
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", player, err))
+			} else {
+				successCount++
+			}
+			errMu.Unlock()
+		}(p)
 	}
-	addLog("HA", fmt.Sprintf("MDZ-16 (DLNA) tocando rádio via proxy: %s", targetURL))
+	wg.Wait()
+
+	if len(errs) > 0 {
+		addLog("WARN", fmt.Sprintf("Algumas saídas falharam ao iniciar rádio (%d/%d ok): %s", successCount, len(players), strings.Join(errs, "; ")))
+	}
+	if successCount == 0 {
+		return fmt.Errorf("falha ao iniciar rádio em %s: %s", strings.Join(players, ", "), strings.Join(errs, "; "))
+	}
+
+	addLog("HA", fmt.Sprintf("Centro de Áudio (%s) tocando rádio via proxy: %s", strings.Join(players, ", "), targetURL))
 	return nil
 }
 
 func stopRadioOnMDZ16() error {
+	return stopAudioOnTarget("Todas")
+}
+
+func stopAudioOnTarget(destino string) error {
+	trimmed := strings.TrimSpace(destino)
+	var players []string
+	stopAll := trimmed == "" || strings.EqualFold(trimmed, "Todas") || strings.EqualFold(trimmed, "Todas + Alexa") || strings.EqualFold(trimmed, "tudo") || strings.EqualFold(trimmed, "casa")
+	if stopAll {
+		players = []string{"media_player.caixa_xiaomi", "media_player.google_nest", "media_player.smart_tv", "media_player.tv_sala"}
+	} else {
+		var includeAlexa bool
+		players, includeAlexa = resolveAudioTargets(trimmed)
+		if len(players) == 0 && includeAlexa {
+			players = discoverAlexaPlayers()
+		}
+	}
+
 	mdz16Mu.Lock()
-	if mdz16RadioCancel != nil {
-		mdz16RadioCancel()
-		mdz16RadioCancel = nil
+	if stopAll {
+		cancelAllRadioStreamsLocked()
+	} else {
+		for _, p := range players {
+			cancelRadioStreamLocked(p)
+		}
 	}
 	mdz16Mu.Unlock()
 
-	if err := callHAService("media_player", "media_stop", map[string]interface{}{"entity_id": mdz16MediaPlayerEntity}); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "does not support") {
-			_ = callHAService("shell_command", "mdz16_comando", map[string]interface{}{"comando": "stop"})
-			addLog("HA", "MDZ-16 (DLNA) já estava parada; fallback stop enviado")
-			return nil
-		}
-		return fmt.Errorf("falha ao parar MDZ-16 via DLNA: %w", err)
+	var wg sync.WaitGroup
+	for _, p := range players {
+		wg.Add(1)
+		go func(player string) {
+			defer wg.Done()
+			if err := callHAService("media_player", "media_stop", map[string]interface{}{"entity_id": player}); err != nil {
+				if player == mdz16MediaPlayerEntity && strings.Contains(strings.ToLower(err.Error()), "does not support") {
+					_ = callHAService("shell_command", "mdz16_comando", map[string]interface{}{"comando": "stop"})
+				}
+			}
+		}(p)
 	}
-	addLog("HA", "MDZ-16 (DLNA) parada (media_stop)")
+	wg.Wait()
+
+	addLog("HA", fmt.Sprintf("Centro de Áudio parado (%s)", strings.Join(players, ", ")))
+	return nil
+}
+
+func setVolumeOnTarget(vol int, destino string) error {
+	if vol < 0 {
+		vol = 0
+	} else if vol > 100 {
+		vol = 100
+	}
+	players, includeAlexa := resolveAudioTargets(destino)
+	if includeAlexa {
+		players = append(players, discoverAlexaPlayers()...)
+	}
+	if len(players) == 0 {
+		return fmt.Errorf("nenhuma saída disponível para ajustar volume")
+	}
+
+	lvl := float64(vol) / 100.0
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var errs []string
+	okCount := 0
+	for _, p := range players {
+		wg.Add(1)
+		go func(player string) {
+			defer wg.Done()
+			if err := callHAService("media_player", "volume_set", map[string]interface{}{"entity_id": player, "volume_level": lvl}); err != nil {
+				errMu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: %v", player, err))
+				errMu.Unlock()
+			} else {
+				errMu.Lock()
+				okCount++
+				errMu.Unlock()
+			}
+		}(p)
+	}
+	wg.Wait()
+	if okCount == 0 && len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -243,7 +479,12 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	addLog("INFO", fmt.Sprintf("MDZ-16 radio req: %s %s UA=%q Range=%q", r.Method, r.URL.Path, r.UserAgent(), r.Header.Get("Range")))
+	playerKey := strings.TrimSpace(r.URL.Query().Get("player"))
+	if playerKey == "" {
+		playerKey = mdz16MediaPlayerEntity
+	}
+
+	addLog("INFO", fmt.Sprintf("MDZ-16 radio req: %s %s player=%s UA=%q Range=%q", r.Method, r.URL.Path, playerKey, r.UserAgent(), r.Header.Get("Range")))
 
 	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	if targetURL == "" {
@@ -274,19 +515,17 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	mdz16Mu.Lock()
-	if mdz16RadioCancel != nil {
-		mdz16RadioCancel()
-	}
-	mdz16RadioStreamID++
-	myID := mdz16RadioStreamID
-	mdz16RadioCancel = cancel
+	cancelRadioStreamLocked(playerKey)
+	mdz16RadioStreamIDs[playerKey]++
+	myID := mdz16RadioStreamIDs[playerKey]
+	mdz16RadioCancels[playerKey] = cancel
 	mdz16Mu.Unlock()
 
 	defer func() {
 		cancel()
 		mdz16Mu.Lock()
-		if mdz16RadioStreamID == myID {
-			mdz16RadioCancel = nil
+		if mdz16RadioStreamIDs[playerKey] == myID {
+			delete(mdz16RadioCancels, playerKey)
 		}
 		mdz16Mu.Unlock()
 	}()
@@ -412,8 +651,9 @@ func handleMDZ16PlayRadio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		URL  string `json:"url"`
-		Name string `json:"name"`
+		URL    string `json:"url"`
+		Name   string `json:"name"`
+		Target string `json:"target"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "JSON inválido", http.StatusBadRequest)
@@ -431,14 +671,14 @@ func handleMDZ16PlayRadio(w http.ResponseWriter, r *http.Request) {
 		}
 		targetURL = resolved
 	}
-	if err := startRadioOnMDZ16(targetURL); err != nil {
+	if err := startRadioOnTarget(targetURL, req.Target); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "url": targetURL, "name": favName})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "url": targetURL, "name": favName, "target": strings.TrimSpace(req.Target)})
 }
 
 func handleMDZ16Stop(w http.ResponseWriter, r *http.Request) {
@@ -446,15 +686,42 @@ func handleMDZ16Stop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	var req struct {
+		Target string `json:"target"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
 	_, _ = io.Copy(io.Discard, r.Body)
-	if err := stopRadioOnMDZ16(); err != nil {
+	if err := stopAudioOnTarget(req.Target); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok"})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "target": strings.TrimSpace(req.Target)})
+}
+
+func handleMDZ16Volume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Volume int    `json:"volume"`
+		Target string `json:"target"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "JSON inválido", http.StatusBadRequest)
+		return
+	}
+	if err := setVolumeOnTarget(req.Volume, req.Target); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "volume": req.Volume, "target": strings.TrimSpace(req.Target)})
 }
 
 func handleMDZ16TTSWav(w http.ResponseWriter, r *http.Request) {
@@ -516,6 +783,7 @@ func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
 	var modelUsed string
 	var tokensUsed int64
 	var userMsgLog string
+	var targetDestino string
 
 	if strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "application/octet-stream") {
 		rawBytes, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
@@ -549,11 +817,13 @@ func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
 			Text      string `json:"text"`
 			User      string `json:"user"`
 			SpeakOnly bool   `json:"speak_only"`
+			Target    string `json:"target"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "JSON inválido", http.StatusBadRequest)
 			return
 		}
+		targetDestino = strings.TrimSpace(req.Target)
 		if strings.TrimSpace(req.User) != "" {
 			userName = strings.TrimSpace(req.User)
 		}
@@ -566,7 +836,11 @@ func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
 		if req.SpeakOnly {
 			reply = text
 		} else {
-			res, err := callGeminiAI(chatID, userName, text, nil)
+			aiPrompt := text
+			if targetDestino != "" {
+				aiPrompt = fmt.Sprintf("[Saída selecionada no painel: %s] %s", targetDestino, text)
+			}
+			res, err := callGeminiAI(chatID, userName, aiPrompt, nil)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -592,7 +866,7 @@ func handleMDZ16Ask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wavLen, err := speakTextOnMDZ16(reply)
+	wavLen, err := speakTextOnTarget(reply, targetDestino)
 	if err != nil {
 		addLog("WARN", fmt.Sprintf("Erro ao falar resposta na MDZ-16: %v", err))
 		w.Header().Set("Content-Type", "application/json")

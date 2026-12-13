@@ -1,3 +1,8 @@
+## 1.7.2
+- Novo **Centro de Áudio da Casa** multi-saída: suporte simultâneo para Caixa Xiaomi (DLNA), Google Nest (Banheiro), TV do Quarto, TV da Sala, grupos (`Caixa + Banheiro`, `Todas`) e avisos nas Echo Dot (`Alexa (Echo Dot)`, `Todas + Alexa` via `notify.alexa_media`)
+- Proxy de rádio `/api/mdz16/radio.mp3` agora isola o stream por jogador (`?player=...`), permitindo múltiplas saídas tocando juntas sem derrubar umas às outras
+- Novo endpoint `POST /api/mdz16/volume` e parâmetro `target` em `/play_radio`, `/stop`, `/ask` e na ferramenta `caixa_xiaomi_mdz16` do Herbie (`destino`)
+
 ## 1.7.1
 - Novo dia alimentar do pet com virada configurável (padrão às **05:00** da manhã): refeições entre `00:00` e `04:59` contam automaticamente no dia anterior (tanto nos botões do HA quanto pelo Herbie no Telegram)
 - Suporte a lançamento retroativo explícito (`data: YYYY-MM-DD`) via Herbie (`registrar_consumo_pet`) e na API `/api/thor/log`
