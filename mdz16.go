@@ -246,6 +246,20 @@ func convertWavToOgg(wavBytes []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+func preparePlayerForNewMedia(player string) {
+	mdz16Mu.Lock()
+	hadStream := mdz16RadioCancels[player] != nil
+	if hadStream {
+		cancelRadioStreamLocked(player)
+	}
+	mdz16Mu.Unlock()
+
+	stopErr := callHAService("media_player", "media_stop", map[string]interface{}{"entity_id": player})
+	if hadStream || stopErr == nil {
+		time.Sleep(800 * time.Millisecond)
+	}
+}
+
 func speakTextOnMDZ16(text string) (int, error) {
 	return speakTextOnTarget(text, "")
 }
@@ -275,9 +289,6 @@ func speakTextOnTarget(text, destino string) (int, error) {
 		}
 
 		mdz16Mu.Lock()
-		for _, p := range players {
-			cancelRadioStreamLocked(p)
-		}
 		mdz16TTSMp3 = mp3Bytes
 		mdz16LastAction = time.Now()
 		mdz16Mu.Unlock()
@@ -292,6 +303,7 @@ func speakTextOnTarget(text, destino string) (int, error) {
 			wg.Add(1)
 			go func(player string) {
 				defer wg.Done()
+				preparePlayerForNewMedia(player)
 				ttsURL := fmt.Sprintf("%s/api/mdz16/tts.mp3?player=%s&t=%d", haLocalBaseURL, url.QueryEscape(player), ts)
 				err := callHAService("media_player", "play_media", map[string]interface{}{
 					"entity_id":          player,
@@ -380,6 +392,7 @@ func startRadioOnTarget(targetURL, destino string) error {
 		wg.Add(1)
 		go func(player string) {
 			defer wg.Done()
+			preparePlayerForNewMedia(player)
 			proxyURL := fmt.Sprintf("%s/api/mdz16/radio.mp3?player=%s&t=%d", haLocalBaseURL, url.QueryEscape(player), ts)
 			err := callHAService("media_player", "play_media", map[string]interface{}{
 				"entity_id":          player,

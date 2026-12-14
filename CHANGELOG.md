@@ -1,3 +1,6 @@
+## 1.7.4
+- Troca instantânea de rádios com 1 clique na Caixa Xiaomi e Google Nest: envia `media_stop` + pausa de 800ms antes do novo `play_media` quando o player já está tocando, evitando que o DLNA pare no 1º clique
+
 ## 1.7.3
 - Correção da troca de rádios com **1 clique**: pre-buffer concluído antes de cancelar o stream anterior por jogador e mapeamento corrigido da `TV da Sala` (`media_player.tv_sala_3`)
 - Suporte a múltiplas saídas combinadas por vírgula (ex.: `"Caixa Xiaomi, Banheiro (Nest), Alexa (Echo Dot)"`) para checkboxes do Lovelace e comandos de voz
