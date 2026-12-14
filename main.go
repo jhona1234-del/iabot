@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.7.5"
+	AppVersion       = "1.7.6"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -556,6 +556,7 @@ func buildHAContext() string {
 	sb.WriteString("- Você não possui delay/sleep no chat; execute ações imediatas.\n")
 
 	sb.WriteString(buildThorContext())
+	sb.WriteString(buildAntigravityContext())
 	return sb.String()
 }
 
@@ -3167,6 +3168,7 @@ func main() {
 	loadSettings()
 	initThorDB()
 	initHistoryDB()
+	loadAntigravityState()
 	addLog("INFO", fmt.Sprintf("Iniciando IABoT v%s...", AppVersion))
 	settingsMu.RLock()
 	curToken := settings.TelegramBotToken
@@ -3181,6 +3183,7 @@ func main() {
 	go startTelegramPolling(ctx)
 
 	go func() {
+		updateAntigravitySensor()
 		for {
 			select {
 			case <-ctx.Done():
@@ -3188,6 +3191,7 @@ func main() {
 			case <-time.After(30 * time.Second):
 				updateSupervisorSensor()
 				updateThorSensors()
+				updateAntigravitySensor()
 			}
 		}
 	}()
@@ -3216,6 +3220,9 @@ func main() {
 	mux.HandleFunc("/api/mdz16/tts.wav", handleMDZ16TTSWav)
 	mux.HandleFunc("/api/mdz16/tts.mp3", handleMDZ16TTSMp3)
 	mux.HandleFunc("/api/mdz16/ask", handleMDZ16Ask)
+	mux.HandleFunc("/api/assist", handleAssist)
+	mux.HandleFunc("/api/antigravity/event", handleAntigravityEvent)
+	mux.HandleFunc("/api/antigravity/status", handleAntigravityStatus)
 
 	port := os.Getenv("PORT")
 	if port == "" {

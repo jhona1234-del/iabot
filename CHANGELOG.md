@@ -1,3 +1,7 @@
+## 1.7.6
+- Novo endpoint `POST /api/assist` para integrar o Herbie nativamente ao Assist do Home Assistant (`custom_components/herbie_assist`)
+- Integração **Antigravity → HA**: endpoints `/api/antigravity/event` e `/api/antigravity/status`, sensor `sensor.antigravity_status`, contexto no Herbie e notificação de conclusão exclusivamente para o admin (Jhonatan)
+
 ## 1.7.5
 - Volume inteligente em passos de 10% (`delta: +10/-10` com `prefer_playing: true`), ajustando automaticamente as saídas que estiverem tocando (ou as marcadas se estiver tudo parado)
 - Novas rádios verificadas adicionadas às favoritas: **K-LOVE Pop**, **Air1** e **ChristianRock.net**
