@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -16,10 +17,13 @@ func TestResolveAudioTargets(t *testing.T) {
 		{"Banheiro (Nest)", []string{"media_player.google_nest"}, false},
 		{"banheiro", []string{"media_player.google_nest"}, false},
 		{"TV do Quarto", []string{"media_player.smart_tv"}, false},
+		{"TV da Sala", []string{"media_player.tv_sala_3"}, false},
 		{"Caixa + Banheiro", []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, false},
 		{"Todas", []string{"media_player.caixa_xiaomi", "media_player.google_nest", "media_player.smart_tv"}, false},
 		{"Alexa (Echo Dot)", nil, true},
 		{"Todas + Alexa", []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, true},
+		{"Caixa Xiaomi, Banheiro (Nest), Alexa (Echo Dot)", []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, true},
+		{"Caixa Xiaomi, Caixa Xiaomi, TV da Sala", []string{"media_player.caixa_xiaomi", "media_player.tv_sala_3"}, false},
 		{"media_player.google_nest", []string{"media_player.google_nest"}, false},
 	}
 
@@ -29,5 +33,31 @@ func TestResolveAudioTargets(t *testing.T) {
 			t.Fatalf("resolveAudioTargets(%q) = (%v, %v), want (%v, %v)",
 				tc.input, gotPlayers, gotAlexa, tc.wantPlayer, tc.wantAlexa)
 		}
+	}
+}
+
+func TestFormatWeatherForecastLines(t *testing.T) {
+	items := []weatherForecastItem{
+		{
+			Datetime:                 "2026-12-14T10:00:00Z",
+			Condition:                "rainy",
+			Temperature:              29.4,
+			TempLow:                  20.7,
+			PrecipitationProbability: 88,
+			Precipitation:            34.6,
+		},
+		{
+			Datetime:    "2026-12-15T10:00:00Z",
+			Condition:   "sunny",
+			Temperature: 31.0,
+			TempLow:     19.0,
+		},
+	}
+	got := formatWeatherForecastLines(items)
+	if !strings.Contains(got, "Seg 14/12: chuva, mín 21°C / máx 29°C, chuva 88% (34.6mm)") {
+		t.Fatalf("unexpected forecast line 1: %s", got)
+	}
+	if !strings.Contains(got, "Ter 15/12: ensolarado, mín 19°C / máx 31°C") {
+		t.Fatalf("unexpected forecast line 2: %s", got)
 	}
 }

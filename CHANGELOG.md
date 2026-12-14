@@ -1,3 +1,9 @@
+## 1.7.3
+- Correção da troca de rádios com **1 clique**: pre-buffer concluído antes de cancelar o stream anterior por jogador e mapeamento corrigido da `TV da Sala` (`media_player.tv_sala_3`)
+- Suporte a múltiplas saídas combinadas por vírgula (ex.: `"Caixa Xiaomi, Banheiro (Nest), Alexa (Echo Dot)"`) para checkboxes do Lovelace e comandos de voz
+- Previsão do tempo dos próximos **7 dias** (`weather.get_forecasts`) injetada no contexto do Herbie em português (máxima, mínima, condição e chuva)
+- Roteamento inteligente de resposta no Telegram/voz: responde no Telegram quando pedido (*"responde aqui"*) ou fala direto na caixa/Nest/Alexa sem duplicar áudio no Telegram
+
 ## 1.7.2
 - Novo **Centro de Áudio da Casa** multi-saída: suporte simultâneo para Caixa Xiaomi (DLNA), Google Nest (Banheiro), TV do Quarto, TV da Sala, grupos (`Caixa + Banheiro`, `Todas`) e avisos nas Echo Dot (`Alexa (Echo Dot)`, `Todas + Alexa` via `notify.alexa_media`)
 - Proxy de rádio `/api/mdz16/radio.mp3` agora isola o stream por jogador (`?player=...`), permitindo múltiplas saídas tocando juntas sem derrubar umas às outras

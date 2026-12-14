@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.7.2"
+	AppVersion       = "1.7.3"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -543,16 +543,157 @@ func buildHAContext() string {
 	}
 	if chosenWeather != nil {
 		sb.WriteString(fmt.Sprintf("- Clima local (%s): condição=%s, temp=%v°C, sensação=%v°C, umidade=%v%%\n",
-			chosenWeather.EntityID, chosenWeather.State, chosenWeather.Attributes["temperature"], chosenWeather.Attributes["apparent_temperature"], chosenWeather.Attributes["humidity"]))
+			chosenWeather.EntityID, translateWeatherCondition(chosenWeather.State), chosenWeather.Attributes["temperature"], chosenWeather.Attributes["apparent_temperature"], chosenWeather.Attributes["humidity"]))
+		if forecastBlock := getHAWeatherForecast(chosenWeather.EntityID); forecastBlock != "" {
+			sb.WriteString(forecastBlock)
+		}
 	}
 
-	sb.WriteString("\nINSTRUÇÕES DE VERACIDADE E CONTROLE:\n")
+	sb.WriteString("\nINSTRUÇÕES DE VERACIDADE, ROTEAMENTO E CONTROLE:\n")
 	sb.WriteString("- Nunca invente estados de sensores, clima, planta Ficus ou alimentação do pet. Use apenas o que está listado acima.\n")
 	sb.WriteString("- Para controlar dispositivos da casa, use a ferramenta controlar_dispositivo_ha (ou a tag [ACTION: domain.service entity_id] caso esteja em modelo sem ferramentas).\n")
+	sb.WriteString("- ROTEAMENTO DE RESPOSTA E ÁUDIO: Se o usuário pedir para responder 'aqui' ou no Telegram (ou não pedir caixa/banheiro/Alexa), responda normalmente no chat sem chamar caixa_xiaomi_mdz16(acao='falar'). Se o usuário pedir para responder/falar no Nest/banheiro, na Caixa Xiaomi, na TV ou na Alexa (ex.: 'responde no Nest', 'fala na caixa Xiaomi', 'avisa na Alexa'), CHAME caixa_xiaomi_mdz16(acao='falar', destino='<destino>', texto='<sua resposta completa e natural>') e devolva uma confirmação curta no Telegram. Se pedir para tocar rádio/parar/volume em qualquer saída (ex.: 'toca K-LOVE 90s no banheiro'), CHAME caixa_xiaomi_mdz16 com o destino exato.\n")
 	sb.WriteString("- Você não possui delay/sleep no chat; execute ações imediatas.\n")
 
 	sb.WriteString(buildThorContext())
 	return sb.String()
+}
+
+type weatherForecastItem struct {
+	Datetime                 string  `json:"datetime"`
+	Condition                string  `json:"condition"`
+	Temperature              float64 `json:"temperature"`
+	TempLow                  float64 `json:"templow"`
+	PrecipitationProbability float64 `json:"precipitation_probability"`
+	Precipitation            float64 `json:"precipitation"`
+	Humidity                 float64 `json:"humidity"`
+	WindSpeed                float64 `json:"wind_speed"`
+}
+
+var (
+	weatherForecastMu    sync.Mutex
+	weatherForecastCache string
+	weatherForecastEnt   string
+	weatherForecastAt    time.Time
+)
+
+func translateWeatherCondition(cond string) string {
+	switch strings.ToLower(strings.TrimSpace(cond)) {
+	case "sunny":
+		return "ensolarado"
+	case "clear-night":
+		return "noite limpa"
+	case "partlycloudy":
+		return "parcialmente nublado"
+	case "cloudy":
+		return "nublado"
+	case "rainy":
+		return "chuva"
+	case "pouring":
+		return "chuva forte"
+	case "lightning", "lightning-rainy":
+		return "tempestade"
+	case "fog":
+		return "neblina"
+	case "windy", "windy-variant":
+		return "ventania"
+	default:
+		return cond
+	}
+}
+
+func formatWeatherForecastLines(forecasts []weatherForecastItem) string {
+	if len(forecasts) == 0 {
+		return ""
+	}
+	weekdays := []string{"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"}
+	var sb strings.Builder
+	sb.WriteString("- Previsão do tempo próximos dias:\n")
+	limit := len(forecasts)
+	if limit > 7 {
+		limit = 7
+	}
+	for i := 0; i < limit; i++ {
+		f := forecasts[i]
+		label := f.Datetime
+		if t, err := time.Parse(time.RFC3339, f.Datetime); err == nil {
+			tLoc := t.In(time.FixedZone("BRT", -3*3600))
+			label = fmt.Sprintf("%s %02d/%02d", weekdays[tLoc.Weekday()], tLoc.Day(), tLoc.Month())
+		} else if len(f.Datetime) >= 10 {
+			if t, err := time.Parse("2006-01-02", f.Datetime[:10]); err == nil {
+				label = fmt.Sprintf("%s %02d/%02d", weekdays[t.Weekday()], t.Day(), t.Month())
+			}
+		}
+		sb.WriteString(fmt.Sprintf("  • %s: %s, mín %.0f°C / máx %.0f°C", label, translateWeatherCondition(f.Condition), f.TempLow, f.Temperature))
+		if f.PrecipitationProbability > 0 || f.Precipitation > 0 {
+			sb.WriteString(fmt.Sprintf(", chuva %.0f%% (%.1fmm)", f.PrecipitationProbability, f.Precipitation))
+		}
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+func getHAWeatherForecast(entityID string) string {
+	if strings.TrimSpace(entityID) == "" {
+		return ""
+	}
+	weatherForecastMu.Lock()
+	if weatherForecastEnt == entityID && weatherForecastCache != "" && time.Since(weatherForecastAt) < 15*time.Minute {
+		cached := weatherForecastCache
+		weatherForecastMu.Unlock()
+		return cached
+	}
+	weatherForecastMu.Unlock()
+
+	token := os.Getenv("SUPERVISOR_TOKEN")
+	if token == "" {
+		return ""
+	}
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"entity_id": entityID,
+		"type":      "daily",
+	})
+	req, err := http.NewRequest("POST", "http://supervisor/core/api/services/weather/get_forecasts?return_response=true", bytes.NewBuffer(payload))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	req = req.WithContext(ctx)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return ""
+	}
+
+	var raw struct {
+		ServiceResponse map[string]struct {
+			Forecast []weatherForecastItem `json:"forecast"`
+		} `json:"service_response"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return ""
+	}
+	entry, ok := raw.ServiceResponse[entityID]
+	if !ok || len(entry.Forecast) == 0 {
+		return ""
+	}
+
+	formatted := formatWeatherForecastLines(entry.Forecast)
+	weatherForecastMu.Lock()
+	weatherForecastEnt = entityID
+	weatherForecastCache = formatted
+	weatherForecastAt = time.Now()
+	weatherForecastMu.Unlock()
+	return formatted
 }
 
 func tryControlDevice(text string) (string, bool) {
@@ -1281,11 +1422,13 @@ type GeminiResponse struct {
 }
 
 type GeminiCallResult struct {
-	SpokenText  string
-	Transcript  string
-	ThorChanged bool
-	ModelUsed   string
-	TokensUsed  int64
+	SpokenText        string
+	Transcript        string
+	ThorChanged       bool
+	AudioSpokenByTool bool
+	AudioTargetLabel  string
+	ModelUsed         string
+	TokensUsed        int64
 }
 
 func buildGeminiTools(petName string) []GeminiTool {
@@ -1369,8 +1512,7 @@ func buildGeminiTools(petName string) []GeminiTool {
 							},
 							"destino": map[string]interface{}{
 								"type":        "STRING",
-								"enum":        audioTargetOptions,
-								"description": "Saída de áudio desejada (padrão: 'Caixa Xiaomi'). Use 'Banheiro (Nest)' para o Google Nest do banheiro, 'Caixa + Banheiro' para sala + banheiro juntos, 'TV do Quarto', 'TV da Sala', 'Todas', 'Alexa (Echo Dot)' ou 'Todas + Alexa' para avisos.",
+								"description": "Saída de áudio desejada (padrão: 'Caixa Xiaomi'). Valores válidos (também aceita vários separados por vírgula, ex: 'Caixa Xiaomi, Banheiro (Nest)'): 'Caixa Xiaomi', 'Banheiro (Nest)', 'TV do Quarto', 'TV da Sala', 'Caixa + Banheiro', 'Todas', 'Alexa (Echo Dot)', 'Todas + Alexa'.",
 							},
 							"texto": map[string]interface{}{
 								"type":        "STRING",
@@ -1663,7 +1805,7 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 			},
 		})
 		currentUserParts = append(currentUserParts, GeminiPart{
-			Text: fmt.Sprintf("Ouça com atenção esta mensagem de voz enviada por %s. Se for um bate-papo casual, história pessoal, comentário do dia a dia ou sobre família, responda de forma calorosa, humana, empática e parceira, como um grande amigo da casa. Se houver pedido para controlar dispositivos da casa ou registrar/consultar alimentação do %s, execute imediatamente as ferramentas correspondentes e confirme com simpatia. Ao final da sua resposta, inclua ocultamente a tag [[TRANSCRICAO: <resumo fiel do que foi falado no áudio>]].", userName, petName),
+			Text: fmt.Sprintf("Ouça com atenção esta mensagem de voz enviada por %s. Se for um bate-papo casual, história pessoal, comentário do dia a dia ou sobre família, responda de forma calorosa, humana, empática e parceira, como um grande amigo da casa. Se o usuário pedir para falar/responder em uma caixa (ex: 'responde no Nest', 'fala na caixa Xiaomi', 'avisa na Alexa'), chame caixa_xiaomi_mdz16(acao='falar', destino='...', texto='<resposta completa>') e responda curto no Telegram; se disser 'responde aqui' ou não citar caixa, responda normalmente no Telegram. Se houver pedido para tocar rádio, controlar dispositivos ou registrar/consultar alimentação do %s, execute imediatamente as ferramentas correspondentes e confirme com simpatia. Ao final da sua resposta, inclua ocultamente a tag [[TRANSCRICAO: <resumo fiel do que foi falado no áudio>]].", userName, petName),
 		})
 	} else {
 		currentUserParts = append(currentUserParts, GeminiPart{Text: userPrompt})
@@ -1758,6 +1900,8 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 		}
 
 		thorChanged := false
+		audioSpokenByTool := false
+		audioTargetLabel := ""
 		var executedSummary []string
 
 		// Roundtrip de Function Calling nativo (até 1 turno de execução)
@@ -1767,6 +1911,19 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 				resMap, changed, label := executeGeminiFunctionCall(fcPart.FunctionCall, userName)
 				if changed {
 					thorChanged = true
+				}
+				if fcPart.FunctionCall != nil && fcPart.FunctionCall.Name == "caixa_xiaomi_mdz16" {
+					acaoArg, _ := fcPart.FunctionCall.Args["acao"].(string)
+					if strings.EqualFold(strings.TrimSpace(acaoArg), "falar") {
+						if okVal, _ := resMap["ok"].(bool); okVal {
+							audioSpokenByTool = true
+							if dst, _ := fcPart.FunctionCall.Args["destino"].(string); strings.TrimSpace(dst) != "" {
+								audioTargetLabel = strings.TrimSpace(dst)
+							} else {
+								audioTargetLabel = "Caixa Xiaomi"
+							}
+						}
+					}
 				}
 				if label != "" {
 					executedSummary = append(executedSummary, label)
@@ -1839,11 +1996,13 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 
 		addLog("IA", fmt.Sprintf("Resposta gerada via [%s] (%d tokens)", modelName, totalTokens))
 		return GeminiCallResult{
-			SpokenText:  replyText,
-			Transcript:  transcript,
-			ThorChanged: thorChanged,
-			ModelUsed:   modelName,
-			TokensUsed:  totalTokens,
+			SpokenText:        replyText,
+			Transcript:        transcript,
+			ThorChanged:       thorChanged,
+			AudioSpokenByTool: audioSpokenByTool,
+			AudioTargetLabel:  audioTargetLabel,
+			ModelUsed:         modelName,
+			TokensUsed:        totalTokens,
 		}, nil
 	}
 
@@ -2531,8 +2690,13 @@ func handleIncomingMessage(token string, msg *struct {
 
 		shouldReplyVoice := (voiceMode == "always") || (voiceMode == "auto" && isVoiceInput)
 		lowerUserText := strings.ToLower(userMsgRecord + " " + text)
-		if strings.Contains(lowerUserText, "responda por audio") || strings.Contains(lowerUserText, "responda por áudio") || strings.Contains(lowerUserText, "responda em audio") || strings.Contains(lowerUserText, "responda em áudio") || strings.Contains(lowerUserText, "manda audio") || strings.Contains(lowerUserText, "manda áudio") {
-			shouldReplyVoice = true
+		if strings.Contains(lowerUserText, "responda por audio") || strings.Contains(lowerUserText, "responda por áudio") || strings.Contains(lowerUserText, "responda em audio") || strings.Contains(lowerUserText, "responda em áudio") || strings.Contains(lowerUserText, "manda audio") || strings.Contains(lowerUserText, "manda áudio") || strings.Contains(lowerUserText, "responda aqui") || strings.Contains(lowerUserText, "responde aqui") {
+			if isVoiceInput || strings.Contains(lowerUserText, "audio") || strings.Contains(lowerUserText, "áudio") {
+				shouldReplyVoice = true
+			}
+		}
+		if aiRes.AudioSpokenByTool && !strings.Contains(lowerUserText, "responda aqui") && !strings.Contains(lowerUserText, "responde aqui") {
+			shouldReplyVoice = false
 		}
 
 		if shouldReplyVoice && spokenReply != "" && !strings.HasPrefix(strings.TrimSpace(spokenReply), "⚠️") {

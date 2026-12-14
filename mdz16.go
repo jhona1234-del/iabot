@@ -22,6 +22,7 @@ const (
 var (
 	mdz16Mu             sync.Mutex
 	mdz16RadioURL       string
+	mdz16PlayerURLs     = make(map[string]string)
 	mdz16RadioCancels   = make(map[string]context.CancelFunc)
 	mdz16RadioStreamIDs = make(map[string]uint64)
 	mdz16TTSWav         []byte
@@ -57,6 +58,30 @@ func cancelAllRadioStreamsLocked() {
 }
 
 func resolveAudioTargets(destino string) (players []string, includeAlexa bool) {
+	if strings.Contains(destino, ",") {
+		seen := make(map[string]bool)
+		for _, part := range strings.Split(destino, ",") {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				continue
+			}
+			subPlayers, subAlexa := resolveAudioTargets(token)
+			if subAlexa {
+				includeAlexa = true
+			}
+			for _, p := range subPlayers {
+				if !seen[p] {
+					seen[p] = true
+					players = append(players, p)
+				}
+			}
+		}
+		if len(players) == 0 && !includeAlexa {
+			return []string{"media_player.caixa_xiaomi"}, false
+		}
+		return players, includeAlexa
+	}
+
 	low := strings.ToLower(strings.TrimSpace(destino))
 	switch low {
 	case "", "caixa xiaomi", "caixa", "xiaomi", "mdz16", "sala":
@@ -66,7 +91,7 @@ func resolveAudioTargets(destino string) (players []string, includeAlexa bool) {
 	case "tv do quarto", "tv quarto", "quarto", "smart_tv":
 		return []string{"media_player.smart_tv"}, false
 	case "tv da sala", "tv sala":
-		return []string{"media_player.tv_sala"}, false
+		return []string{"media_player.tv_sala_3"}, false
 	case "caixa + banheiro", "sala + banheiro", "sala e banheiro", "junto", "sincronizado":
 		return []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, false
 	case "todas", "tudo", "casa", "todas (caixa + nest + tv quarto)":
@@ -339,7 +364,7 @@ func startRadioOnTarget(targetURL, destino string) error {
 
 	mdz16Mu.Lock()
 	for _, p := range players {
-		cancelRadioStreamLocked(p)
+		mdz16PlayerURLs[p] = targetURL
 	}
 	mdz16RadioURL = targetURL
 	mdz16LastAction = time.Now()
@@ -395,7 +420,7 @@ func stopAudioOnTarget(destino string) error {
 	var players []string
 	stopAll := trimmed == "" || strings.EqualFold(trimmed, "Todas") || strings.EqualFold(trimmed, "Todas + Alexa") || strings.EqualFold(trimmed, "tudo") || strings.EqualFold(trimmed, "casa")
 	if stopAll {
-		players = []string{"media_player.caixa_xiaomi", "media_player.google_nest", "media_player.smart_tv", "media_player.tv_sala"}
+		players = []string{"media_player.caixa_xiaomi", "media_player.google_nest", "media_player.smart_tv", "media_player.tv_sala_3"}
 	} else {
 		var includeAlexa bool
 		players, includeAlexa = resolveAudioTargets(trimmed)
@@ -489,7 +514,11 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	if targetURL == "" {
 		mdz16Mu.Lock()
-		targetURL = mdz16RadioURL
+		if pURL := strings.TrimSpace(mdz16PlayerURLs[playerKey]); pURL != "" {
+			targetURL = pURL
+		} else {
+			targetURL = mdz16RadioURL
+		}
 		mdz16Mu.Unlock()
 	}
 
@@ -514,21 +543,7 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
-	mdz16Mu.Lock()
-	cancelRadioStreamLocked(playerKey)
-	mdz16RadioStreamIDs[playerKey]++
-	myID := mdz16RadioStreamIDs[playerKey]
-	mdz16RadioCancels[playerKey] = cancel
-	mdz16Mu.Unlock()
-
-	defer func() {
-		cancel()
-		mdz16Mu.Lock()
-		if mdz16RadioStreamIDs[playerKey] == myID {
-			delete(mdz16RadioCancels, playerKey)
-		}
-		mdz16Mu.Unlock()
-	}()
+	defer cancel()
 
 	cmd := exec.CommandContext(
 		ctx,
@@ -580,6 +595,21 @@ func handleMDZ16RadioStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Falha ao conectar na rádio de origem: "+msg, http.StatusBadGateway)
 		return
 	}
+
+	mdz16Mu.Lock()
+	cancelRadioStreamLocked(playerKey)
+	mdz16RadioStreamIDs[playerKey]++
+	myID := mdz16RadioStreamIDs[playerKey]
+	mdz16RadioCancels[playerKey] = cancel
+	mdz16Mu.Unlock()
+
+	defer func() {
+		mdz16Mu.Lock()
+		if mdz16RadioStreamIDs[playerKey] == myID {
+			delete(mdz16RadioCancels, playerKey)
+		}
+		mdz16Mu.Unlock()
+	}()
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
