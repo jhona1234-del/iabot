@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -39,6 +40,13 @@ var audioTargetOptions = []string{
 	"Todas",
 	"Alexa (Echo Dot)",
 	"Todas + Alexa",
+}
+
+var knownAudioPlayers = []string{
+	"media_player.caixa_xiaomi",
+	"media_player.google_nest",
+	"media_player.smart_tv",
+	"media_player.tv_sala_3",
 }
 
 func cancelRadioStreamLocked(playerKey string) {
@@ -136,9 +144,12 @@ type MDZ16RadioFavorite struct {
 var mdz16Favorites = []MDZ16RadioFavorite{
 	{Name: "CC247", URL: "https://26283.live.streamtheworld.com/CC247AAC.aac"},
 	{Name: "K-LOVE", URL: "https://maestro.emfcdn.com/stream_for/k-love/airable/aac"},
+	{Name: "K-LOVE Pop", URL: "https://maestro.emfcdn.com/stream_for/k-love-pop/airable/aac"},
 	{Name: "K-LOVE 2000s", URL: "https://maestro.emfcdn.com/stream_for/k-love-2000s/airable/aac"},
 	{Name: "K-LOVE 90s", URL: "https://maestro.emfcdn.com/stream_for/k-love-90s/airable/aac"},
 	{Name: "K-LOVE 80s", URL: "https://maestro.emfcdn.com/stream_for/k-love-80s/airable/aac"},
+	{Name: "Air1", URL: "https://maestro.emfcdn.com/stream_for/air1/airable/aac"},
+	{Name: "ChristianRock.net", URL: "https://listen.christianrock.net/stream/11/"},
 	{Name: "Rede Mensagem", URL: "https://stm27.xcast.com.br:10730/stream"},
 	{Name: "Novo Tempo", URL: "https://streamradio.novotempo.com/CDN-RADIO-PT/smil:radionovotempo.smil/playlist.m3u8"},
 	{Name: "Antena 1 POA", URL: "https://antenaone.crossradio.com.br/stream/1"},
@@ -470,6 +481,99 @@ func stopAudioOnTarget(destino string) error {
 	return nil
 }
 
+func calcSteppedVolume(curLvl float64, delta int) int {
+	if curLvl < 0 {
+		curLvl = 0
+	} else if curLvl > 1 {
+		curLvl = 1
+	}
+	curPct := int(math.Round(curLvl * 100.0))
+	base := int(math.Round(float64(curPct)/10.0)) * 10
+	next := base + delta
+	if next < 0 {
+		return 0
+	}
+	if next > 100 {
+		return 100
+	}
+	return next
+}
+
+func stepVolumeOnTarget(delta int, destino string, preferPlaying bool) (map[string]int, error) {
+	states := getHAEntities()
+	stateMap := make(map[string]HAEntityState, len(states))
+	for _, st := range states {
+		stateMap[st.EntityID] = st
+	}
+
+	var targets []string
+	if preferPlaying {
+		seen := make(map[string]bool)
+		candidates := append([]string{}, knownAudioPlayers...)
+		for _, ap := range discoverAlexaPlayers() {
+			candidates = append(candidates, ap)
+		}
+		for _, p := range candidates {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			if st, ok := stateMap[p]; ok {
+				if strings.EqualFold(st.State, "playing") || strings.EqualFold(st.State, "buffering") {
+					targets = append(targets, p)
+				}
+			}
+		}
+	}
+
+	if len(targets) == 0 {
+		players, includeAlexa := resolveAudioTargets(destino)
+		targets = append(targets, players...)
+		if includeAlexa {
+			targets = append(targets, discoverAlexaPlayers()...)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("nenhuma saída disponível para ajustar volume")
+	}
+
+	applied := make(map[string]int)
+	var mu sync.Mutex
+	var errs []string
+	var wg sync.WaitGroup
+
+	for _, p := range targets {
+		wg.Add(1)
+		go func(player string) {
+			defer wg.Done()
+			curLvl := 0.30
+			if st, ok := stateMap[player]; ok {
+				if v, okV := st.Attributes["volume_level"].(float64); okV {
+					curLvl = v
+				}
+			}
+			nextPct := calcSteppedVolume(curLvl, delta)
+			err := callHAService("media_player", "volume_set", map[string]interface{}{
+				"entity_id":    player,
+				"volume_level": float64(nextPct) / 100.0,
+			})
+			mu.Lock()
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", player, err))
+			} else {
+				applied[player] = nextPct
+			}
+			mu.Unlock()
+		}(p)
+	}
+	wg.Wait()
+
+	if len(applied) == 0 && len(errs) > 0 {
+		return nil, fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return applied, nil
+}
+
 func setVolumeOnTarget(vol int, destino string) error {
 	if vol < 0 {
 		vol = 0
@@ -750,11 +854,30 @@ func handleMDZ16Volume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Volume int    `json:"volume"`
-		Target string `json:"target"`
+		Volume        int    `json:"volume"`
+		Delta         int    `json:"delta"`
+		PreferPlaying bool   `json:"prefer_playing"`
+		Target        string `json:"target"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "JSON inválido", http.StatusBadRequest)
+		return
+	}
+	if req.Delta != 0 {
+		applied, err := stepVolumeOnTarget(req.Delta, req.Target, req.PreferPlaying)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":         "ok",
+			"delta":          req.Delta,
+			"prefer_playing": req.PreferPlaying,
+			"applied":        applied,
+		})
 		return
 	}
 	if err := setVolumeOnTarget(req.Volume, req.Target); err != nil {

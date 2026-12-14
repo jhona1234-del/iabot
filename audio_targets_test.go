@@ -61,3 +61,36 @@ func TestFormatWeatherForecastLines(t *testing.T) {
 		t.Fatalf("unexpected forecast line 2: %s", got)
 	}
 }
+
+func TestCalcSteppedVolume(t *testing.T) {
+	cases := []struct {
+		curLvl float64
+		delta  int
+		want   int
+	}{
+		{0.30, 10, 40},
+		{0.30, -10, 20},
+		{0.28, 10, 40},
+		{0.28, -10, 20},
+		{0.29, 10, 40},
+		{0.31, -10, 20},
+		{0.0, -10, 0},
+		{0.0, 10, 10},
+		{1.0, 10, 100},
+		{0.95, 10, 100},
+		{1.0, -10, 90},
+	}
+	for _, tc := range cases {
+		if got := calcSteppedVolume(tc.curLvl, tc.delta); got != tc.want {
+			t.Fatalf("calcSteppedVolume(%v, %d) = %d, want %d", tc.curLvl, tc.delta, got, tc.want)
+		}
+	}
+}
+
+func TestNewFavoritesExist(t *testing.T) {
+	for _, name := range []string{"K-LOVE Pop", "Air1", "ChristianRock.net"} {
+		if url, ok := findMDZ16Favorite(name); !ok || url == "" {
+			t.Fatalf("favorite %q missing or empty", name)
+		}
+	}
+}

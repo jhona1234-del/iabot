@@ -1,3 +1,7 @@
+## 1.7.5
+- Volume inteligente em passos de 10% (`delta: +10/-10` com `prefer_playing: true`), ajustando automaticamente as saídas que estiverem tocando (ou as marcadas se estiver tudo parado)
+- Novas rádios verificadas adicionadas às favoritas: **K-LOVE Pop**, **Air1** e **ChristianRock.net**
+
 ## 1.7.4
 - Troca instantânea de rádios com 1 clique na Caixa Xiaomi e Google Nest: envia `media_stop` + pausa de 800ms antes do novo `play_media` quando o player já está tocando, evitando que o DLNA pare no 1º clique
 
