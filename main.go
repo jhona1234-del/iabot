@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.7.6"
+	AppVersion       = "1.7.7"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -552,7 +552,7 @@ func buildHAContext() string {
 	sb.WriteString("\nINSTRUÇÕES DE VERACIDADE, ROTEAMENTO E CONTROLE:\n")
 	sb.WriteString("- Nunca invente estados de sensores, clima, planta Ficus ou alimentação do pet. Use apenas o que está listado acima.\n")
 	sb.WriteString("- Para controlar dispositivos da casa, use a ferramenta controlar_dispositivo_ha (ou a tag [ACTION: domain.service entity_id] caso esteja em modelo sem ferramentas).\n")
-	sb.WriteString("- ROTEAMENTO DE RESPOSTA E ÁUDIO: Se o usuário pedir para responder 'aqui' ou no Telegram (ou não pedir caixa/banheiro/Alexa), responda normalmente no chat sem chamar caixa_xiaomi_mdz16(acao='falar'). Se o usuário pedir para responder/falar no Nest/banheiro, na Caixa Xiaomi, na TV ou na Alexa (ex.: 'responde no Nest', 'fala na caixa Xiaomi', 'avisa na Alexa'), CHAME caixa_xiaomi_mdz16(acao='falar', destino='<destino>', texto='<sua resposta completa e natural>') e devolva uma confirmação curta no Telegram. Se pedir para tocar rádio/parar/volume em qualquer saída (ex.: 'toca K-LOVE 90s no banheiro'), CHAME caixa_xiaomi_mdz16 com o destino exato.\n")
+	sb.WriteString("- ROTEAMENTO DE RESPOSTA E ÁUDIO: Se o usuário pedir para responder 'aqui' ou no Telegram (ou não pedir caixa/banheiro/TV/Alexa), responda normalmente no chat sem chamar caixa_xiaomi_mdz16(acao='falar'). Se o usuário pedir para responder/falar no Nest/banheiro, na Caixa Xiaomi, na TV do Quarto (Aiwa), na TV da Sala ou na Alexa — INCLUSIVE em pedidos repetidos ou consecutivos ('fala de novo na TV', 'fala pela TV do quarto pra ela') — você DEVE OBRIGATORIAMENTE CHAMAR caixa_xiaomi_mdz16(acao='falar', destino='<destino>', texto='<sua resposta completa e natural>') em CADA turno e NUNCA afirmar que falou lá sem ter chamado a ferramenta. Devolva apenas uma confirmação curta no Telegram. Se pedir para tocar rádio/parar/volume em qualquer saída (ex.: 'toca K-LOVE 90s no banheiro'), CHAME caixa_xiaomi_mdz16 com o destino exato.\n")
 	sb.WriteString("- Você não possui delay/sleep no chat; execute ações imediatas.\n")
 
 	sb.WriteString(buildThorContext())
@@ -1979,10 +1979,15 @@ func callGeminiAI(userChatID, userName, userPrompt string, audioBytes []byte) (G
 			}
 		}
 
+		modelHistText := replyText
+		if len(executedSummary) > 0 {
+			modelHistText = fmt.Sprintf("[Ferramentas executadas: %s]\n%s", strings.Join(executedSummary, "; "), replyText)
+		}
+
 		chatHistoryMu.Lock()
 		newHist := append(baseHistory,
 			GeminiContent{Role: "user", Parts: []GeminiPart{{Text: histUserText}}},
-			GeminiContent{Role: "model", Parts: []GeminiPart{{Text: replyText}}},
+			GeminiContent{Role: "model", Parts: []GeminiPart{{Text: modelHistText}}},
 		)
 		if len(newHist) > 12 {
 			newHist = newHist[len(newHist)-12:]
@@ -2698,6 +2703,19 @@ func handleIncomingMessage(token string, msg *struct {
 		}
 		if aiRes.AudioSpokenByTool && !strings.Contains(lowerUserText, "responda aqui") && !strings.Contains(lowerUserText, "responde aqui") {
 			shouldReplyVoice = false
+		} else if !aiRes.AudioSpokenByTool {
+			if fallbackTarget := detectRequestedAudioTarget(userMsgRecord + " " + text); fallbackTarget != "" && spokenReply != "" && !strings.HasPrefix(strings.TrimSpace(spokenReply), "⚠️") {
+				addLog("INFO", fmt.Sprintf("Fallback automático de áudio disparado para %s", fallbackTarget))
+				go func(txt, dst string) {
+					cleanSpeech := cleanTextForAssistSpeech(txt)
+					if n, speakErr := speakTextOnTarget(cleanSpeech, dst); speakErr != nil {
+						addLog("WARN", fmt.Sprintf("Erro no fallback automático de áudio (%s): %v", dst, speakErr))
+					} else {
+						addLog("VOICE", fmt.Sprintf("Resposta falada via Herbie/Fallback (%s | %d bytes MP3)", dst, n))
+					}
+				}(spokenReply, fallbackTarget)
+				shouldReplyVoice = false
+			}
 		}
 
 		if shouldReplyVoice && spokenReply != "" && !strings.HasPrefix(strings.TrimSpace(spokenReply), "⚠️") {

@@ -17,7 +17,10 @@ func TestResolveAudioTargets(t *testing.T) {
 		{"Banheiro (Nest)", []string{"media_player.google_nest"}, false},
 		{"banheiro", []string{"media_player.google_nest"}, false},
 		{"TV do Quarto", []string{"media_player.smart_tv"}, false},
+		{"TV Aiwa", []string{"media_player.smart_tv"}, false},
+		{"aiwa", []string{"media_player.smart_tv"}, false},
 		{"TV da Sala", []string{"media_player.tv_sala_3"}, false},
+		{"televisão da sala", []string{"media_player.tv_sala_3"}, false},
 		{"Caixa + Banheiro", []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, false},
 		{"Todas", []string{"media_player.caixa_xiaomi", "media_player.google_nest", "media_player.smart_tv"}, false},
 		{"Alexa (Echo Dot)", nil, true},
@@ -91,6 +94,42 @@ func TestNewFavoritesExist(t *testing.T) {
 	for _, name := range []string{"K-LOVE Pop", "Air1", "ChristianRock.net"} {
 		if url, ok := findMDZ16Favorite(name); !ok || url == "" {
 			t.Fatalf("favorite %q missing or empty", name)
+		}
+	}
+}
+
+func TestDetectRequestedAudioTarget(t *testing.T) {
+	cases := []struct {
+		prompt string
+		want   string
+	}{
+		{"A Cláudia não está acreditando que estou falando pela TV do quarto, pede para falar de novo alguma coisa", "TV do Quarto"},
+		{"Não, não, fala pela TV do quarto para ela, né?", "TV do Quarto"},
+		{"responder pela TV Aiwa", "TV do Quarto"},
+		{"pode falar no nest", "Banheiro (Nest)"},
+		{"me avisa na caixa xiaomi", "Caixa Xiaomi"},
+		{"fala pela tv da sala", "TV da Sala"},
+		{"avisa na alexa", "Alexa (Echo Dot)"},
+		{"responde aqui no telegram sobre a TV do quarto", ""},
+		{"responda aqui sobre o nest", ""},
+		{"toca K-LOVE no banheiro", ""},
+	}
+	for _, tc := range cases {
+		if got := detectRequestedAudioTarget(tc.prompt); got != tc.want {
+			t.Fatalf("detectRequestedAudioTarget(%q) = %q, want %q", tc.prompt, got, tc.want)
+		}
+	}
+}
+
+func TestIsIgnoredTVActivity(t *testing.T) {
+	for _, ignored := range []string{"", "com.google.android.apps.mediashell", "com.google.android.tv.remote.service", "com.android.systemui"} {
+		if !isIgnoredTVActivity(ignored) {
+			t.Fatalf("expected %q to be ignored", ignored)
+		}
+	}
+	for _, app := range []string{"org.smarttube.stable", "com.netflix.ninja", "com.google.android.youtube.tv"} {
+		if isIgnoredTVActivity(app) {
+			t.Fatalf("expected %q NOT to be ignored", app)
 		}
 	}
 }

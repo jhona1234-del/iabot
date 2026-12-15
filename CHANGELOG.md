@@ -1,3 +1,8 @@
+## 1.7.7
+- Volume mínimo automático de **50%** nas falas do Herbie na **Caixa Xiaomi** e no **Banheiro (Nest)** (mantendo pedidos explícitos de volume como *"no 40"* e preservando volumes acima de 50%)
+- **TV do Quarto (Google TV Aiwa)** volta automaticamente para o app/tela anterior após o Herbie falar (fecha o overlay do Cast sem desligar a TV e reabre o app capturado como SmartTube, etc.)
+- Roteamento multi-turno garantido (histórico de ferramentas + fallback automático no servidor para TV/Nest/Caixa/Alexa em pedidos consecutivos, sem vazar áudio no Telegram)
+
 ## 1.7.6
 - Novo endpoint `POST /api/assist` para integrar o Herbie nativamente ao Assist do Home Assistant (`custom_components/herbie_assist`)
 - Integração **Antigravity → HA**: endpoints `/api/antigravity/event` e `/api/antigravity/status`, sensor `sensor.antigravity_status`, contexto no Herbie e notificação de conclusão exclusivamente para o admin (Jhonatan)

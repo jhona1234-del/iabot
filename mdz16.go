@@ -29,6 +29,10 @@ var (
 	mdz16TTSWav         []byte
 	mdz16TTSMp3         []byte
 	mdz16LastAction     time.Time
+	mdz16ExplicitVolAt  = make(map[string]time.Time)
+	mdz16PlayerTTSSeq   = make(map[string]uint64)
+	mdz16LastTVApp      = make(map[string]string)
+	mdz16LastTVAppAt    = make(map[string]time.Time)
 )
 
 var audioTargetOptions = []string{
@@ -96,9 +100,9 @@ func resolveAudioTargets(destino string) (players []string, includeAlexa bool) {
 		return []string{"media_player.caixa_xiaomi"}, false
 	case "banheiro (nest)", "banheiro", "nest", "google nest", "google_nest":
 		return []string{"media_player.google_nest"}, false
-	case "tv do quarto", "tv quarto", "quarto", "smart_tv":
+	case "tv do quarto", "tv quarto", "quarto", "smart_tv", "tv aiwa", "aiwa", "tv quarto aiwa", "televisão do quarto", "televisao do quarto":
 		return []string{"media_player.smart_tv"}, false
-	case "tv da sala", "tv sala":
+	case "tv da sala", "tv sala", "televisão da sala", "televisao da sala":
 		return []string{"media_player.tv_sala_3"}, false
 	case "caixa + banheiro", "sala + banheiro", "sala e banheiro", "junto", "sincronizado":
 		return []string{"media_player.caixa_xiaomi", "media_player.google_nest"}, false
@@ -257,8 +261,225 @@ func convertWavToOgg(wavBytes []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+func getHAEntityStateByID(entityID string) (HAEntityState, bool) {
+	for _, st := range getHAEntities() {
+		if st.EntityID == entityID {
+			return st, true
+		}
+	}
+	return HAEntityState{}, false
+}
+
+func isIgnoredTVActivity(act string) bool {
+	low := strings.ToLower(strings.TrimSpace(act))
+	return low == "" ||
+		low == "com.google.android.apps.mediashell" ||
+		low == "com.google.android.tv.remote.service" ||
+		low == "com.android.systemui"
+}
+
+func snapshotTVActivity(player string) (wasOn bool, prevApp string) {
+	if player != "media_player.smart_tv" {
+		return false, ""
+	}
+	states := getHAEntities()
+	stateMap := make(map[string]HAEntityState, len(states))
+	for _, st := range states {
+		stateMap[st.EntityID] = st
+	}
+	rem, hasRem := stateMap["remote.tv_do_quarto"]
+	mp, hasMP := stateMap["media_player.tv_do_quarto"]
+	wasOn = (hasRem && strings.EqualFold(rem.State, "on")) || (hasMP && strings.EqualFold(mp.State, "on"))
+
+	act := ""
+	if hasRem {
+		if v, ok := rem.Attributes["current_activity"].(string); ok {
+			act = strings.TrimSpace(v)
+		}
+	}
+	if act == "" && hasMP {
+		if v, ok := mp.Attributes["app_id"].(string); ok {
+			act = strings.TrimSpace(v)
+		}
+	}
+
+	mdz16Mu.Lock()
+	defer mdz16Mu.Unlock()
+	if !isIgnoredTVActivity(act) {
+		mdz16LastTVApp[player] = act
+		mdz16LastTVAppAt[player] = time.Now()
+		return wasOn, act
+	}
+	if cached := mdz16LastTVApp[player]; cached != "" && time.Since(mdz16LastTVAppAt[player]) < 2*time.Minute {
+		return wasOn, cached
+	}
+	return wasOn, ""
+}
+
+func restoreTVAfterTTS(player string, mySeq uint64, mp3BytesLen int, tvWasOn bool, prevApp string) {
+	if player != "media_player.smart_tv" {
+		return
+	}
+	estSec := float64(mp3BytesLen) / 16000.0
+	if estSec < 2.0 {
+		estSec = 2.0
+	}
+	time.Sleep(2 * time.Second)
+
+	deadline := time.Duration((estSec + 12.0) * float64(time.Second))
+	maxWait := time.Duration((estSec + 4.0) * float64(time.Second))
+	start := time.Now()
+	sawPlaying := false
+
+	for time.Since(start) < deadline {
+		mdz16Mu.Lock()
+		curSeq := mdz16PlayerTTSSeq[player]
+		mdz16Mu.Unlock()
+		if curSeq != mySeq {
+			return
+		}
+		if st, ok := getHAEntityStateByID(player); ok {
+			low := strings.ToLower(strings.TrimSpace(st.State))
+			if low == "playing" || low == "buffering" {
+				sawPlaying = true
+			} else if sawPlaying && (low == "idle" || low == "paused" || low == "off") {
+				break
+			}
+		}
+		if time.Since(start) >= maxWait {
+			break
+		}
+		time.Sleep(700 * time.Millisecond)
+	}
+
+	mdz16Mu.Lock()
+	curSeq := mdz16PlayerTTSSeq[player]
+	mdz16Mu.Unlock()
+	if curSeq != mySeq {
+		return
+	}
+
+	_ = callHAService("media_player", "turn_off", map[string]interface{}{"entity_id": player})
+	time.Sleep(900 * time.Millisecond)
+
+	mdz16Mu.Lock()
+	curSeq = mdz16PlayerTTSSeq[player]
+	mdz16Mu.Unlock()
+	if curSeq != mySeq {
+		return
+	}
+
+	if tvWasOn {
+		rem, hasRem := getHAEntityStateByID("remote.tv_do_quarto")
+		curAct := ""
+		if hasRem {
+			if v, ok := rem.Attributes["current_activity"].(string); ok {
+				curAct = strings.TrimSpace(v)
+			}
+		}
+		if prevApp != "" && !strings.EqualFold(curAct, prevApp) {
+			_ = callHAService("remote", "turn_on", map[string]interface{}{
+				"entity_id": "remote.tv_do_quarto",
+				"activity":  prevApp,
+			})
+		} else if strings.EqualFold(curAct, "com.google.android.apps.mediashell") {
+			_ = callHAService("remote", "send_command", map[string]interface{}{
+				"entity_id": "remote.tv_do_quarto",
+				"command":   "BACK",
+			})
+		}
+	}
+	addLog("INFO", fmt.Sprintf("TV do Quarto restaurada após resposta do Herbie (app=%s)", prevApp))
+}
+
+func ensureMinSpeechVolume(player string) (needsPostCheck bool) {
+	if player != "media_player.caixa_xiaomi" && player != "media_player.google_nest" {
+		return false
+	}
+	mdz16Mu.Lock()
+	explicitAt := mdz16ExplicitVolAt[player]
+	mdz16Mu.Unlock()
+	if !explicitAt.IsZero() && time.Since(explicitAt) < 15*time.Second {
+		return false
+	}
+
+	st, ok := getHAEntityStateByID(player)
+	if !ok {
+		return true
+	}
+	curLvl, hasVol := st.Attributes["volume_level"].(float64)
+	if !hasVol {
+		return true
+	}
+	if curLvl < 0.50 {
+		if err := callHAService("media_player", "volume_set", map[string]interface{}{
+			"entity_id":    player,
+			"volume_level": 0.50,
+		}); err == nil {
+			addLog("INFO", fmt.Sprintf("Volume mínimo de fala (50%%) aplicado em %s (estava %.0f%%)", player, curLvl*100.0))
+		}
+	}
+	return false
+}
+
+func detectRequestedAudioTarget(userText string) string {
+	low := strings.ToLower(strings.TrimSpace(userText))
+	if low == "" {
+		return ""
+	}
+	for _, herePhrase := range []string{"responda aqui", "responde aqui", "no telegram", "pelo telegram", "aqui mesmo"} {
+		if strings.Contains(low, herePhrase) {
+			return ""
+		}
+	}
+
+	hasSpeechCue := false
+	for _, cue := range []string{"fala", "fale", "falando", "responde", "responda", "responder", "manda", "mande", "mandar", "avisa", "avise", "diga", "diz", "repete", "repita", "de novo", "novamente"} {
+		if strings.Contains(low, cue) {
+			hasSpeechCue = true
+			break
+		}
+	}
+	if !hasSpeechCue {
+		return ""
+	}
+
+	targetMap := []struct {
+		phrase string
+		target string
+	}{
+		{"tv do quarto", "TV do Quarto"},
+		{"tv quarto", "TV do Quarto"},
+		{"tv aiwa", "TV do Quarto"},
+		{"aiwa", "TV do Quarto"},
+		{"televisão do quarto", "TV do Quarto"},
+		{"televisao do quarto", "TV do Quarto"},
+		{"tv da sala", "TV da Sala"},
+		{"tv sala", "TV da Sala"},
+		{"televisão da sala", "TV da Sala"},
+		{"televisao da sala", "TV da Sala"},
+		{"nest", "Banheiro (Nest)"},
+		{"banheiro", "Banheiro (Nest)"},
+		{"caixa xiaomi", "Caixa Xiaomi"},
+		{"caixinha", "Caixa Xiaomi"},
+		{"na caixa", "Caixa Xiaomi"},
+		{"pela caixa", "Caixa Xiaomi"},
+		{"mdz16", "Caixa Xiaomi"},
+		{"alexa", "Alexa (Echo Dot)"},
+		{"echo dot", "Alexa (Echo Dot)"},
+		{"na echo", "Alexa (Echo Dot)"},
+	}
+	for _, item := range targetMap {
+		if strings.Contains(low, item.phrase) {
+			return item.target
+		}
+	}
+	return ""
+}
+
 func preparePlayerForNewMedia(player string) {
 	mdz16Mu.Lock()
+	mdz16PlayerTTSSeq[player]++
 	hadStream := mdz16RadioCancels[player] != nil
 	if hadStream {
 		cancelRadioStreamLocked(player)
@@ -314,7 +535,17 @@ func speakTextOnTarget(text, destino string) (int, error) {
 			wg.Add(1)
 			go func(player string) {
 				defer wg.Done()
+				var tvWasOn bool
+				var prevApp string
+				if player == "media_player.smart_tv" {
+					tvWasOn, prevApp = snapshotTVActivity(player)
+				}
 				preparePlayerForNewMedia(player)
+				mdz16Mu.Lock()
+				mySeq := mdz16PlayerTTSSeq[player]
+				mdz16Mu.Unlock()
+
+				needsPostVol := ensureMinSpeechVolume(player)
 				ttsURL := fmt.Sprintf("%s/api/mdz16/tts.mp3?player=%s&t=%d", haLocalBaseURL, url.QueryEscape(player), ts)
 				err := callHAService("media_player", "play_media", map[string]interface{}{
 					"entity_id":          player,
@@ -331,6 +562,23 @@ func speakTextOnTarget(text, destino string) (int, error) {
 					successCount++
 				}
 				errMu.Unlock()
+
+				if err == nil {
+					if needsPostVol {
+						go func(pl string, seq uint64) {
+							time.Sleep(1200 * time.Millisecond)
+							mdz16Mu.Lock()
+							same := mdz16PlayerTTSSeq[pl] == seq
+							mdz16Mu.Unlock()
+							if same {
+								_ = ensureMinSpeechVolume(pl)
+							}
+						}(player, mySeq)
+					}
+					if player == "media_player.smart_tv" {
+						go restoreTVAfterTTS(player, mySeq, len(mp3Bytes), tvWasOn, prevApp)
+					}
+				}
 			}(p)
 		}
 		wg.Wait()
@@ -602,6 +850,9 @@ func setVolumeOnTarget(vol int, destino string) error {
 				errs = append(errs, fmt.Sprintf("%s: %v", player, err))
 				errMu.Unlock()
 			} else {
+				mdz16Mu.Lock()
+				mdz16ExplicitVolAt[player] = time.Now()
+				mdz16Mu.Unlock()
 				errMu.Lock()
 				okCount++
 				errMu.Unlock()
