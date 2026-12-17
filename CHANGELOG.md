@@ -1,3 +1,6 @@
+## 1.7.8
+- Integração nativa com o **SmartCart (Lista de Compras Inteligente)**: nova ferramenta `lista_compras` no Herbie (adicionar itens, listar pendências, ver sugestões de reposição e consultar histórico de preços) e contexto automático via `sensor.lista_compras_status`
+
 ## 1.7.7
 - Volume mínimo automático de **50%** nas falas do Herbie na **Caixa Xiaomi** e no **Banheiro (Nest)** (mantendo pedidos explícitos de volume como *"no 40"* e preservando volumes acima de 50%)
 - **TV do Quarto (Google TV Aiwa)** volta automaticamente para o app/tela anterior após o Herbie falar (fecha o overlay do Cast sem desligar a TV e reabre o app capturado como SmartTube, etc.)

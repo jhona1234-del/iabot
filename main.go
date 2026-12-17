@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.7.7"
+	AppVersion       = "1.7.8"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -556,6 +556,7 @@ func buildHAContext() string {
 	sb.WriteString("- Você não possui delay/sleep no chat; execute ações imediatas.\n")
 
 	sb.WriteString(buildThorContext())
+	sb.WriteString(buildSmartCartContext(entities))
 	sb.WriteString(buildAntigravityContext())
 	return sb.String()
 }
@@ -1536,6 +1537,37 @@ func buildGeminiTools(petName string) []GeminiTool {
 						"required": []string{"acao"},
 					},
 				},
+				{
+					Name:        "lista_compras",
+					Description: "Gerencia a Lista de Compras Inteligente (SmartCart): adiciona itens à lista, consulta o que falta comprar, mostra itens vencendo/para repor e histórico de preços por mercado/dia da semana.",
+					Parameters: map[string]interface{}{
+						"type": "OBJECT",
+						"properties": map[string]interface{}{
+							"acao": map[string]interface{}{
+								"type":        "STRING",
+								"enum":        []string{"adicionar", "listar", "sugestoes", "historico_item"},
+								"description": "Ação: 'adicionar' coloca itens na lista; 'listar' vê a lista atual; 'sugestoes' mostra itens vencendo e gastos; 'historico_item' consulta menor preço/duração de um item.",
+							},
+							"item": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Nome do item (ex: 'Café', 'Leite').",
+							},
+							"itens": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Vários itens separados por vírgula (ex: 'Arroz, Feijão, Ovos').",
+							},
+							"quantidade": map[string]interface{}{
+								"type":        "NUMBER",
+								"description": "Quantidade planejada (padrão 1).",
+							},
+							"unidade": map[string]interface{}{
+								"type":        "STRING",
+								"description": "Unidade opcional (un, kg, g, L, ml, pct).",
+							},
+						},
+						"required": []string{"acao"},
+					},
+				},
 			},
 		},
 	}
@@ -1695,6 +1727,9 @@ func executeGeminiFunctionCall(fc *GeminiFunctionCall, userName string) (map[str
 		default:
 			return map[string]interface{}{"ok": false, "error": "acao inválida para caixa_xiaomi_mdz16"}, false, ""
 		}
+
+	case "lista_compras":
+		return executeSmartCartTool(fc.Args)
 	}
 	return map[string]interface{}{"ok": false, "error": "função desconhecida"}, false, ""
 }
