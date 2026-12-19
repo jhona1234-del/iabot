@@ -10,7 +10,80 @@ import (
 	"strings"
 )
 
-const smartCartKeyPath = "/share/smartcart_internal.key"
+const (
+	smartCartKeyPath       = "/share/smartcart_internal.key"
+	smartCartPublicURLFile = "/share/smartcart_public_url.txt"
+)
+
+func getSmartCartPublicURL() string {
+	if raw, err := os.ReadFile(smartCartPublicURLFile); err == nil {
+		if u := strings.TrimSpace(string(raw)); strings.HasPrefix(u, "https://") {
+			return u
+		}
+	}
+	for _, e := range getHAEntities() {
+		if e.EntityID == "sensor.lista_compras_status" {
+			if u, ok := e.Attributes["public_https_url"].(string); ok && strings.HasPrefix(strings.TrimSpace(u), "https://") {
+				return strings.TrimSpace(u)
+			}
+		}
+	}
+	return ""
+}
+
+func isSmartCartLinkRequest(low string) bool {
+	if low == "" {
+		return false
+	}
+	hasTarget := strings.Contains(low, "compra") || strings.Contains(low, "lista") || strings.Contains(low, "smartcart") || strings.Contains(low, "mercado")
+	hasLinkCue := strings.Contains(low, "link") || strings.Contains(low, "url") || strings.Contains(low, "abrir") || strings.Contains(low, "abre") || strings.Contains(low, "acessar") || strings.Contains(low, "endereço") || strings.Contains(low, "endereco")
+	return hasTarget && hasLinkCue
+}
+
+func buildSmartCartLinkTelegramReply() (string, *InlineKeyboardMarkup) {
+	pubURL := getSmartCartPublicURL()
+	var sb strings.Builder
+	sb.WriteString("🛒 <b>SmartCart — Lista de Compras</b>\n\n")
+
+	for _, e := range getHAEntities() {
+		if e.EntityID == "sensor.lista_compras_status" && e.State != "unavailable" && e.State != "unknown" {
+			sb.WriteString(fmt.Sprintf("• <b>Pendentes:</b> %s item(ns)\n", e.State))
+			if itens, ok := e.Attributes["itens_pendentes"].([]interface{}); ok && len(itens) > 0 {
+				var names []string
+				for i, it := range itens {
+					if i >= 8 {
+						names = append(names, fmt.Sprintf("+%d", len(itens)-8))
+						break
+					}
+					names = append(names, fmt.Sprintf("%v", it))
+				}
+				sb.WriteString(fmt.Sprintf("• <b>Itens:</b> %s\n", strings.Join(names, ", ")))
+			}
+			if mSpend, ok := e.Attributes["gasto_mes_brl"].(float64); ok && mSpend > 0 {
+				sb.WriteString(fmt.Sprintf("• <b>Gasto no mês:</b> R$ %.2f\n", mSpend))
+			}
+			break
+		}
+	}
+
+	if pubURL != "" {
+		sb.WriteString(fmt.Sprintf("\n🌐 <b>Link externo (HTTPS):</b>\n<code>%s</code>\n\n<i>Isolado do Home Assistant — exige login da sua Casa.</i>", pubURL))
+		markup := &InlineKeyboardMarkup{
+			InlineKeyboard: [][]InlineKeyboardButton{
+				{
+					{
+						Text: "🛒 Abrir SmartCart (HTTPS)",
+						URL:  pubURL,
+					},
+				},
+			},
+		}
+		return sb.String(), markup
+	}
+
+	sb.WriteString("\n⚠️ O túnel HTTPS externo ainda está iniciando. Tente novamente em alguns segundos (ou acesse pela rede local em <code>http://192.168.100.10:8096</code>).")
+	return sb.String(), nil
+}
 
 func smartCartBaseURL() string {
 	if v := strings.TrimSpace(os.Getenv("SMARTCART_URL")); v != "" {
@@ -167,6 +240,13 @@ func executeSmartCartTool(args map[string]interface{}) (map[string]interface{}, 
 		}
 		return map[string]interface{}{"ok": true, "acao": "adicionar", "adicionados": added, "erros": errs}, false, "Lista: +" + strings.Join(added, ", ")
 
+	case "link":
+		pubURL := getSmartCartPublicURL()
+		if pubURL == "" {
+			return map[string]interface{}{"ok": false, "error": "túnel HTTPS do SmartCart ainda está iniciando"}, false, ""
+		}
+		return map[string]interface{}{"ok": true, "acao": "link", "public_https_url": pubURL}, false, "Link SmartCart"
+
 	case "listar", "sugestoes":
 		dash, err := callSmartCartAPI(http.MethodGet, "/api/v1/dashboard", nil)
 		if err != nil {
@@ -174,6 +254,7 @@ func executeSmartCartTool(args map[string]interface{}) (map[string]interface{}, 
 		}
 		return map[string]interface{}{
 			"ok":                    true,
+			"public_https_url":      getSmartCartPublicURL(),
 			"active_list":           dash["active_list"],
 			"cart_summary":          dash["cart_summary"],
 			"replenish_suggestions": dash["replenish_suggestions"],

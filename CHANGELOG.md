@@ -1,3 +1,6 @@
+## 1.7.9
+- Novo comando `/compras` (`/lista`, `/smartcart`) e suporte por voz/texto para o Herbie enviar o botão clicável **`🛒 Abrir SmartCart (HTTPS)`** com o link externo `trycloudflare.com` e resumo da lista
+
 ## 1.7.8
 - Integração nativa com o **SmartCart (Lista de Compras Inteligente)**: nova ferramenta `lista_compras` no Herbie (adicionar itens, listar pendências, ver sugestões de reposição e consultar histórico de preços) e contexto automático via `sensor.lista_compras_status`
 

@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.7.8"
+	AppVersion       = "1.7.9"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -1545,8 +1545,8 @@ func buildGeminiTools(petName string) []GeminiTool {
 						"properties": map[string]interface{}{
 							"acao": map[string]interface{}{
 								"type":        "STRING",
-								"enum":        []string{"adicionar", "listar", "sugestoes", "historico_item"},
-								"description": "Ação: 'adicionar' coloca itens na lista; 'listar' vê a lista atual; 'sugestoes' mostra itens vencendo e gastos; 'historico_item' consulta menor preço/duração de um item.",
+								"enum":        []string{"adicionar", "listar", "sugestoes", "historico_item", "link"},
+								"description": "Ação: 'adicionar' coloca itens na lista; 'listar' vê a lista atual; 'sugestoes' mostra itens vencendo e gastos; 'historico_item' consulta menor preço/duração de um item; 'link' retorna o link HTTPS externo do SmartCart.",
 							},
 							"item": map[string]interface{}{
 								"type":        "STRING",
@@ -2645,6 +2645,16 @@ func handleIncomingMessage(token string, msg *struct {
 		}
 	}
 
+	isShoppingLinkQuery := textLowerClean == "/compras" || textLowerClean == "/lista" || textLowerClean == "/smartcart" ||
+		textLowerClean == "compras" || textLowerClean == "lista de compras" ||
+		isSmartCartLinkRequest(textLowerClean)
+
+	if isShoppingLinkQuery {
+		msgSC, markupSC := buildSmartCartLinkTelegramReply()
+		sendTelegramMessage(token, userChatID, msgSC, markupSC)
+		return
+	}
+
 	if !isVoiceInput {
 		if spokenQuick, summaryQuick, handled := tryQuickThorShorthand(text, userName); handled {
 			addLog("MSG", fmt.Sprintf("[%s]: %s", userName, text))
@@ -2761,14 +2771,28 @@ func handleIncomingMessage(token string, msg *struct {
 					if thorSummary != "" {
 						_ = sendTelegramMessage(token, userChatID, formatTelegramHTML(thorSummary), nil)
 					}
+					if isSmartCartLinkRequest(lowerUserText) {
+						msgSC, markupSC := buildSmartCartLinkTelegramReply()
+						_ = sendTelegramMessage(token, userChatID, msgSC, markupSC)
+					}
 					return
 				}
 				addLog("WARN", fmt.Sprintf("Falha ao enviar voz no Telegram: %v. Enviando texto.", err))
 			}
 		}
 
+		var replyMarkup *InlineKeyboardMarkup
+		if isSmartCartLinkRequest(lowerUserText) {
+			if pubURL := getSmartCartPublicURL(); pubURL != "" {
+				replyMarkup = &InlineKeyboardMarkup{
+					InlineKeyboard: [][]InlineKeyboardButton{
+						{{Text: "🛒 Abrir SmartCart (HTTPS)", URL: pubURL}},
+					},
+				}
+			}
+		}
 		formattedReply := formatTelegramHTML(fullTextReply)
-		_ = sendTelegramMessage(token, userChatID, formattedReply, nil)
+		_ = sendTelegramMessage(token, userChatID, formattedReply, replyMarkup)
 	} else {
 		sendTelegramMessage(token, userChatID, "🤖 A IA está desativada no momento.", nil)
 	}
