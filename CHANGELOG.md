@@ -1,3 +1,6 @@
+## 1.8.0
+- Novo endpoint `POST /api/ask` para perguntas vindas da **Amazfit Band 7 (HA Pulse)** via `rest_command.iabot_ask?return_response`, com suporte opcional a `send_telegram` e `telegram_target`
+
 ## 1.7.9
 - Novo comando `/compras` (`/lista`, `/smartcart`) e suporte por voz/texto para o Herbie enviar o botão clicável **`🛒 Abrir SmartCart (HTTPS)`** com o link externo `trycloudflare.com` e resumo da lista
 
