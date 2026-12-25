@@ -1,3 +1,6 @@
+## 1.8.2
+- Modo **Zero-YAML** para a **Amazfit Band 7 (HA Pulse)**: perguntas (`/thor`, atalhos rápidos e Gemini) e exportação de arquivos `.log`/`.json` no Telegram agora funcionam pelo próprio `POST /api/send_telegram` (`rest_command.herbie_telegram?return_response`), sem precisar editar o `configuration.yaml`
+
 ## 1.8.1
 - Exportação de logs da **Amazfit Band 7 (HA Pulse)** como arquivo real `.log`/`.json` via Telegram (`sendDocument`) em `POST /api/ask` (`action: "export_logs"`) e `POST /api/band/logs`
 

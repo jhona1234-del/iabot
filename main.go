@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.8.1"
+	AppVersion       = "1.8.2"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -2867,6 +2867,10 @@ func handleSendTelegram(w http.ResponseWriter, r *http.Request) {
 	var req SendNotificationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON payload"}`, http.StatusBadRequest)
+		return
+	}
+
+	if tryHandleBandTunnel(w, req.Target, req.Message) {
 		return
 	}
 

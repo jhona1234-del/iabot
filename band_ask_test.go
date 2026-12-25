@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -69,6 +70,52 @@ func TestHandleBandLogsValidation(t *testing.T) {
 	handleBandLogs(recEmpty, reqEmpty)
 	if recEmpty.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty content, got %d", recEmpty.Code)
+	}
+}
+
+func TestDecodeBandPayload(t *testing.T) {
+	original := "rest_command.herbie_telegram\n\"aspas\" +25g pão café"
+	encoded := "URI:" + url.PathEscape(original)
+	got := decodeBandPayload(encoded)
+	if got != original {
+		t.Fatalf("got %q, want %q", got, original)
+	}
+	if decodeBandPayload("/thor") != "/thor" {
+		t.Fatalf("expected plain text unchanged")
+	}
+}
+
+func TestHandleSendTelegramBandTunnel(t *testing.T) {
+	// /thor via Zero-YAML tunnel
+	bodyAsk := `{"target":"__band_ask__:tg=0:Jhonatan","message":"/thor"}`
+	reqAsk := httptest.NewRequest(http.MethodPost, "/api/send_telegram", bytes.NewBufferString(bodyAsk))
+	recAsk := httptest.NewRecorder()
+	handleSendTelegram(recAsk, reqAsk)
+	if recAsk.Code != http.StatusOK {
+		t.Fatalf("expected 200 for __band_ask__ /thor, got %d: %s", recAsk.Code, recAsk.Body.String())
+	}
+	var respAsk map[string]interface{}
+	if err := json.Unmarshal(recAsk.Body.Bytes(), &respAsk); err != nil {
+		t.Fatalf("invalid JSON response: %v", err)
+	}
+	if respAsk["band_tunnel"] != true {
+		t.Fatalf("expected band_tunnel=true, got %v", respAsk["band_tunnel"])
+	}
+	if respAsk["success"] != true {
+		t.Fatalf("expected success=true, got %v", respAsk["success"])
+	}
+	ans, _ := respAsk["answer"].(string)
+	if ans == "" {
+		t.Fatalf("expected non-empty answer for /thor")
+	}
+
+	// __band_export__ com content vazio (URI de espacos) -> 400
+	bodyExp := `{"target":"__band_export__:json:Jhonatan","message":"URI:%20%20%20"}`
+	reqExp := httptest.NewRequest(http.MethodPost, "/api/send_telegram", bytes.NewBufferString(bodyExp))
+	recExp := httptest.NewRecorder()
+	handleSendTelegram(recExp, reqExp)
+	if recExp.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty __band_export__, got %d: %s", recExp.Code, recExp.Body.String())
 	}
 }
 

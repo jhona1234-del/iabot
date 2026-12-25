@@ -115,9 +115,9 @@ mode: single
 
 ## Perguntas pela Amazfit Band 7 (HA Pulse)
 
-A partir da versão `1.8.0`, o IABoT expõe `POST /api/ask` na porta `8099` para receber perguntas e devolver a resposta da IA em JSON (e opcionalmente enviar também no Telegram). Na `1.8.1`, também exporta arquivos `.log`/`.json` direto para o Telegram via `sendDocument` (`action: "export_logs"` ou `POST /api/band/logs`).
+A partir da versão `1.8.2`, o **HA Pulse** funciona em modo **Zero-YAML** usando automaticamente o `rest_command.herbie_telegram` já existente no Home Assistant (via `POST /api/send_telegram` com `?return_response`), suportando perguntas ao Gemini, comandos `/thor`, atalhos rápidos e exportação de arquivos `.log`/`.json` direto para o Telegram sem precisar editar o `configuration.yaml`.
 
-Adicione ao seu `configuration.yaml`:
+*(Opcional)* Caso prefira um serviço dedicado, o endpoint `POST /api/ask` continua disponível na porta `8099`:
 
 ```yaml
 rest_command:
