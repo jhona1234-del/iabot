@@ -29,7 +29,7 @@ import (
 var dashboardHTML string
 
 const (
-	AppVersion       = "1.8.0"
+	AppVersion       = "1.8.1"
 	AppDeveloper     = "Jhonatan Garcia (jhona1234)"
 	DefaultPort      = "8099"
 	SettingsFilePath = "/data/iabot_settings.json"
@@ -3299,6 +3299,7 @@ func main() {
 	mux.HandleFunc("/api/mdz16/ask", handleMDZ16Ask)
 	mux.HandleFunc("/api/assist", handleAssist)
 	mux.HandleFunc("/api/ask", handleAsk)
+	mux.HandleFunc("/api/band/logs", handleBandLogs)
 	mux.HandleFunc("/api/antigravity/event", handleAntigravityEvent)
 	mux.HandleFunc("/api/antigravity/status", handleAntigravityStatus)
 

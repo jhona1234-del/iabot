@@ -115,7 +115,7 @@ mode: single
 
 ## Perguntas pela Amazfit Band 7 (HA Pulse)
 
-A partir da versão `1.8.0`, o IABoT expõe `POST /api/ask` na porta `8099` para receber perguntas e devolver a resposta da IA em JSON (e opcionalmente enviar também no Telegram).
+A partir da versão `1.8.0`, o IABoT expõe `POST /api/ask` na porta `8099` para receber perguntas e devolver a resposta da IA em JSON (e opcionalmente enviar também no Telegram). Na `1.8.1`, também exporta arquivos `.log`/`.json` direto para o Telegram via `sendDocument` (`action: "export_logs"` ou `POST /api/band/logs`).
 
 Adicione ao seu `configuration.yaml`:
 
@@ -126,7 +126,7 @@ rest_command:
     method: POST
     timeout: 45
     content_type: "application/json"
-    payload: '{{ {"question": question, "user": user | default("Jhonatan"), "send_telegram": send_telegram | default(false), "telegram_target": telegram_target | default("")} | to_json }}'
+    payload: '{{ {"question": question | default(""), "user": user | default("Jhonatan"), "send_telegram": send_telegram | default(false), "telegram_target": telegram_target | default(""), "action": action | default(""), "format": format | default(""), "content": content | default(""), "filename": filename | default("")} | to_json }}'
 ```
 
 Ao chamar `/api/services/rest_command/iabot_ask?return_response`, a resposta volta em `service_response.content.answer` e o status do envio ao Telegram em `service_response.content.telegram_sent`.

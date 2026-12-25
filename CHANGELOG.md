@@ -1,3 +1,6 @@
+## 1.8.1
+- Exportação de logs da **Amazfit Band 7 (HA Pulse)** como arquivo real `.log`/`.json` via Telegram (`sendDocument`) em `POST /api/ask` (`action: "export_logs"`) e `POST /api/band/logs`
+
 ## 1.8.0
 - Novo endpoint `POST /api/ask` para perguntas vindas da **Amazfit Band 7 (HA Pulse)** via `rest_command.iabot_ask?return_response`, com suporte opcional a `send_telegram` e `telegram_target`
 
